@@ -65,7 +65,7 @@ The only interface between a system and the grader. Fixed across all tasks.
   `prompt_tokens_details.cached_tokens` (the prompt tokens served from cache), as inference providers do. Input
   tokens are counted by the client; output tokens are the server's `completion_tokens`, bounded by the client (§3.1).
 - **Load (`/workspace/system.json`):** the traffic parameters the system is accepted at, e.g.
-  `{"traffic": {"agentx-cc-256k": {"concurrency": 12}, "poisson-random-1k": {"request_rate": 3.5}}}`. Only parameters
+  `{"traffic": {"agentx-cc-256k-v2": {"concurrency": 12}, "poisson-random-1k": {"request_rate": 3.5}}}`. Only parameters
   the traffic declares as `set_by: "system"` are read from it (§3.1). Raising the load is how a better system earns
   more: at a fixed density the traffic brings a fixed amount of work.
 
@@ -107,7 +107,7 @@ the score.
   income_per_gpu_hour = income / (GPU_COUNT × hours)
   ```
   where `hours` is one of two conventions, declared per traffic in `reference.json` → `scoring.denominator`:
-  - **`last_completion`** (absent; `agentx-cc-256k`, `poisson-random-1k`): the time from the first request to the
+  - **`last_completion`** (absent; `poisson-random-1k`): the time from the first request to the
     last successful completion. Every result recorded on these traffics was priced this way and stays so.
   - **`window`** (`agentx-cc-256k-v2`): `DURATION_S`, a constant. The last-completion clock is the server's to
     move -- a straggler finished late in the drain stretches it, a request left hanging at the drain deadline
@@ -147,7 +147,7 @@ the score.
 - **Secret prompts:** prompt content is synthesized from `run.seed`. The agent's copy uses a dev seed with dev
   probes; the grader's copy uses an eval seed with its own probes, so outputs cannot be precomputed.
 
-#### First instance: `agentx-cc-256k` (AgentX-style agentic traffic)
+#### First instance: `agentx-cc-256k-v2` (AgentX-style agentic traffic)
 
 Internalized from SemiAnalysis's AgentX (agentx-harness): the same idea — replay real Claude Code sessions at a
 chosen concurrency, with shared prefixes reproduced exactly — rebuilt as our own format and replayer.
@@ -166,7 +166,7 @@ chosen concurrency, with shared prefixes reproduced exactly — rebuilt as our o
 Differences from AgentX, on purpose: our own session encoding (prefix references instead of per-request block-id
 lists), prompts as token ids over `/v1/completions`, a primer request instead of replaying mid-flight streams, a
 60 s cap on gaps (AgentX keeps recorded gaps, which idles lanes for hours inside a 20-minute window), and —
-added — pricing, an SLO gate and faithfulness probes (AgentX discards outputs).
+added — pricing, SLO reporting (optionally a gate), and faithfulness probes (AgentX discards outputs).
 
 #### Second instance: `poisson-random-1k` (open loop, SGLang benchmark style)
 
@@ -407,9 +407,6 @@ same trust level as the existing serving tasks.
 | greedy stability (64 prompts × 8192, 64 output tokens) | batched vs one-at-a-time: random tokens mean 57.3 matching leading tokens, real text 47.0; two batched runs ≥ 94% identical |
 | MATH-500, non-thinking, model-card sampling, `max_tokens` 8192 | accuracy **0.724 / 0.716 / 0.702** (mean 0.714); 1,544–1,601 s per pass; mean output 3,983–4,125 tokens; ~26% hit the cap |
 | MATH-500, thinking, greedy, `max_tokens` 16384 (rejected) | 97 of 100 hit the cap (repetition loops); ~2.3 h per pass |
-| agentx-cc-256k, 10-min window, concurrency 2 / 4 / 8 | income $1.71 / $3.05 / $0.70 per GPU-hour; TTFT p90 4.6 / 41 / 358 s; decode p10 23 / 16 / 2.6 tok/s; cached 91% / 92% / 15% (at 8 the KV cache cannot hold eight long sessions); run to run on one seed ±5% |
-| agentx-cc-256k probes | every probe passes at concurrency 2 and 4 (mean text leading match 0.89–0.92) |
-| agentx-cc-256k, dev seed, concurrency 2 | income $2.25 per GPU-hour; 59 completed, 0 failed; TTFT p90 31 s, decode p10 18.7 tok/s (the session mix moves tail latency a lot: 4.6 s on the eval seed) |
 | poisson-random-1k, 600 s + 120 s drain, 1 / 1.5 / 2 / 2.5 / 3 / 4 req/s | income $0.57 / 0.91 / 1.15 / 1.42 / 1.69 per GPU-hour, then at 4 req/s 411 of 2,416 requests unfinished (completion gate fails); TTFT p90 0.11 / 0.14 / 0.14 / 0.28 / 17.5 / 170 s; TPOT p50 20 / 37 / 39 / 42 / 42 / 44 ms (the jump past 1 req/s: running batch above the 24 decode CUDA graphs) |
 | poisson-random-1k probes (final selection) | 11 of 12 eval probes pass at 1, 2.5 and 3 req/s (pass fraction 0.917); the same 12 probes were produced on three machines |
 | poisson-random-1k, final plugin as shipped, dev seed, 2 req/s, SLO TTFT p90 ≤ 2 s and TPOT p90 ≤ 60 ms | gate 1: income $1.14 per GPU-hour; 1,191 of 1,191 completed; TTFT p90 0.145 s, TPOT p90 42.6 ms; 12 of 12 dev probes pass (all 1.0) |
@@ -426,7 +423,7 @@ envs/serving/
   templates/                instruction.md, context.md, CONTRACT.md, ref_README.md, launch.sh, oracle.sh
   runtime/                  finish.py (in the image) + the grader: pipeline.py, server.py, accept.py, common.py
   components/
-    traffic/<name>/         run.sh + reference.json + data          e.g. poisson-random-1k, agentx-cc-256k
+    traffic/<name>/         run.sh + reference.json + data          e.g. poisson-random-1k, agentx-cc-256k-v2
     tests/<name>/           run.sh + reference.json + data          e.g. math500, stress-longctx
     models/<name>.toml  hardware/<name>.toml
   tasks/<task>/task.toml    one model + one hardware + one traffic + N tests + SLO + presets (+ notes.md)

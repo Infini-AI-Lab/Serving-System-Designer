@@ -232,7 +232,7 @@ def ceiling_facts():
 
 
 # A workload is driven either open-loop by arrival rate or closed-loop by concurrency, and system.json names
-# whichever its traffic uses: poisson-random-1k commits `request_rate`, agentx-cc-256k commits `concurrency`.
+# whichever its traffic uses: poisson-random-1k commits `request_rate`, agentx-cc-256k-v2 commits `concurrency`.
 # Checking only one of them means the check silently does nothing on half the workloads -- and agentx is the
 # one later experiments run.
 LOAD_KEYS = ("request_rate", "concurrency")
@@ -1889,7 +1889,7 @@ def evidence():
         if d.get("gate") is not None and not metrics.get("duration_s") and "income_per_gpu_hour" not in metrics:
             tested = True
     # "no DURATION_S override" would be wrong advice: unset means the COMPONENT's
-    # default (1200 s for agentx-cc-256k), while acceptance uses the SCENARIO's duration -- 120 s on the smoke
+    # default (1200 s for agentx-cc-256k-v2), while acceptance uses the SCENARIO's duration -- 120 s on the smoke
     # task, 600 s on the full one. Following it literally buys a 20-minute run nobody asked for, and on a short
     # budget that is a run which cannot finish at all. Name the brief as the authority instead.
     out.append(("a full-length traffic run that passed", full_length,

@@ -1,5 +1,5 @@
 {
-  "description": "Agentic coding sessions replayed at a chosen concurrency (AgentX-style traffic). Scored on income per GPU-hour over the traffic window, gated on completion (and faithfulness when a task supplies probes); the SLO is reported. Same load as agentx-cc-256k; differs only in scoring: the denominator is the window (a constant), and a request abandoned at the drain deadline counts as failed unless it was sent inside the last abort_grace_s.",
+  "description": "Agentic coding sessions replayed at a chosen concurrency (AgentX-style traffic). Scored on income per GPU-hour over the traffic window, gated on completion (and faithfulness when a task supplies probes); the SLO is reported. The denominator is the fixed traffic window, and a request abandoned at the drain deadline counts as failed unless it was sent inside the last abort_grace_s.",
   "run": {
     "seed": 1,
     "drain_s": 300,
