@@ -1,0 +1,7 @@
+# Built into the test's virtual environment at image build time.
+transformers==5.17.0
+jinja2==3.1.6
+absl-py==2.3.1
+immutabledict==4.2.1
+langdetect==1.0.9
+nltk==3.9.2

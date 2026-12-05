@@ -1,0 +1,16 @@
+{
+  "description": "IFEval strict instruction following on all 541 prompts through the model's chat template and /v1/completions. A prompt passes only when every verifiable instruction passes. The strict prompt accuracy gate is calibrated on the reference serving system. Strict instruction accuracy is reported for diagnosis.",
+  "request": {
+    "max_tokens": 4096,
+    "temperature": 0.0,
+    "concurrency": 16,
+    "request_timeout_s": 1800,
+    "chat_template_kwargs": {"enable_thinking": false}
+  },
+  "gates": {},
+  "gate_rules": {
+    "reference_runs": 3,
+    "sigmas": 5,
+    "sigma_floor": 0.004
+  }
+}
