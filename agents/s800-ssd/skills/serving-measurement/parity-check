@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Does a changed engine compute what the engine before it computed? Greedy outputs on a fixed probe set, compared with a
+saved run of the parent engine: the exactness gate for each engine version (requiring bit-identical greedy outputs
+except at near-ties within tolerance).
+
+    parity-check --save stock               run the probes on the server now and save them as parity/stock.json
+    parity-check                            run them, save under the engine's digest, compare with parity/stock.json
+    parity-check --against P5-v1            compare with parity/P5-v1.json (the parent: the engine this one was built on)
+    parity-check --json                     the comparison as JSON
+
+The probes are this tool's own prompts (code, arithmetic, recall over a long context, chat), never the traffic replay.
+Each runs greedy (temperature 0, a fixed number of tokens, the end token ignored) with the top two log-probabilities at
+every position, twice: one request at a time (batch 1), and all at once (a batch). Each shape is compared with the same
+shape of the saved run, because a bf16 engine's outputs can change with the batch.
+
+Per probe: identical, or diverged at token k. A divergence where the saved run's top two candidates were within
+--tolerance nats of each other is a near-tie: a different kernel or accumulation order may break it either way. Any
+other divergence DIFFERS: the engine computes something else, and it is not an optimization of the same model.
+Verdict: exact | near-tie | DIFFERS. Exit 0 exact or near-tie, 1 DIFFERS, 2 refused or failed.
+
+Never during a traffic run: it refuses while the design manager's GPU reservation is held, or while the server reports
+requests of another client (--force skips only the second). About a minute on a warm server.
+"""
+import argparse
+import hashlib
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+WORKDIR = Path(os.environ.get("TASK_WORKDIR", "/workspace"))
+OUT = WORKDIR / "parity"
+MEMORY = WORKDIR / "explore" / "memory.json"
+PLAN = WORKDIR / "explore" / "plan.json"
+FILLER = ("Section {i}. The archive keeps record {i} under shelf {j}; its index card lists the donor, the year "
+          "{y}, and the room where it was last read. ")
+PROBES = [
+    "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number iteratively.\"\"\"\n",
+    "Write a Python function that parses an ISO 8601 date string and returns a datetime object.\n\n```python\n",
+    "Compute 37 * 43 step by step, then 1234 + 5678, then explain which is larger.\n",
+    "Question: A train leaves at 09:40 and arrives at 13:05. How long is the trip in minutes?\nAnswer:",
+    "List the planets of the solar system in order from the Sun, with one fact about each.\n1.",
+    "Translate to French: 'The meeting is moved to Thursday because the room is booked.'\n",
+    "Summarize the following in two sentences: Caching reuses computed results for repeated inputs, trading memory "
+    "for time; eviction policies decide what to drop when memory is full.\n",
+    "You are a helpful assistant.\nUser: What is the difference between a process and a thread?\nAssistant:",
+    "SELECT name, COUNT(*) FROM orders GROUP BY name HAVING COUNT(*) > 3 ORDER BY 2 DESC; -- explain this query:\n",
+    "Fix the bug:\n```python\ndef mean(xs):\n    return sum(xs) / len(xs) if xs else 0\nprint(mean([1, 2, 3, 4]))\n```\n",
+    "The quick brown fox jumps over the lazy dog. Count the letters in each word of that sentence.\n",
+    "{\"task\": \"plan\", \"steps\": [",
+]
+
+
+def long_probe(n):
+    """A recall question over a context of n sections, so prefill and the attention over a long prefix are exercised."""
+    body = "".join(FILLER.format(i=i, j=(i * 7) % 31, y=1900 + (i * 13) % 120) for i in range(n))
+    return body + f"\nQuestion: under which shelf is record {n // 2} kept, and in which year was it donated?\nAnswer:"
+
+
+def all_probes(long_sections):
+    return PROBES + [long_probe(long_sections), long_probe(long_sections * 4)]
+
+
+def http(base, path, body=None, timeout=10):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(base + path, data=data, method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json"} if data else {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read().decode(errors="replace")
+
+
+def listening(host, port):
+    try:
+        socket.create_connection((host, port), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def process_generation(pid):
+    try:
+        return Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def gpu_lease():
+    try:
+        lease = json.loads(MEMORY.read_text()).get("gpu_lease") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    if lease.get("generation") and process_generation(lease.get("pid")) == lease["generation"]:
+        return lease
+    return None
+
+
+def busy(base):
+    try:
+        _, text = http(base, "/metrics", timeout=5)
+        vals = [float(line.rsplit(None, 1)[-1]) for line in text.splitlines()
+                if line.startswith(("sglang:num_running_reqs", "sglang:num_queue_reqs")) and not line.startswith("#")]
+        return sum(vals) if vals else None
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+def engine_label():
+    """The engine now serving, as the design manager knows it, else "unknown"."""
+    try:
+        plan = json.loads(PLAN.read_text())
+        eng = plan.get("engine") or {}
+        return ((eng.get("digest") or "") if isinstance(eng, dict) else str(eng or ""))[:12] or "unknown"   # no digest before a run is filed
+    except (OSError, ValueError, AttributeError):
+        return "unknown"
+
+
+def generate(base, prompt, tokens, timeout):
+    body = {"text": prompt, "sampling_params": {"temperature": 0, "max_new_tokens": tokens, "ignore_eos": True},
+            "return_logprob": True, "top_logprobs_num": 2, "logprob_start_len": -1}
+    out = json.loads(http(base, "/generate", body, timeout)[1])
+    meta = out.get("meta_info") or {}
+    ids = [int(x[1]) for x in meta.get("output_token_logprobs") or []]
+    gaps = []
+    for row in meta.get("output_top_logprobs") or []:
+        top = sorted((float(x[0]) for x in (row or []) if x and x[0] is not None), reverse=True)
+        gaps.append(round(top[0] - top[1], 4) if len(top) >= 2 else None)
+    if not ids:
+        raise ValueError("the server returned no output token ids (return_logprob unsupported?)")
+    return {"ids": ids, "gaps": gaps}
+
+
+def run_probes(base, prompts, tokens, timeout):
+    sequential = [generate(base, p, tokens, timeout) for p in prompts]
+    batched, errors = [None] * len(prompts), []
+
+    def one(i):
+        try:
+            batched[i] = generate(base, prompts[i], tokens, timeout)
+        except Exception as e:  # noqa: BLE001 - reported below
+            errors.append(f"probe {i}: {type(e).__name__}: {e}")
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(len(prompts))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise RuntimeError("; ".join(errors[:3]))
+    return {"batch1": sequential, "batch": batched}
+
+
+def compare(now, saved, tolerance):
+    """Per shape and probe: identical, a near-tie divergence, or a real one."""
+    rows, verdict = [], "exact"
+    for shape in ("batch1", "batch"):
+        for i, (a, b) in enumerate(zip(now[shape], saved[shape])):
+            k = next((j for j, (x, y) in enumerate(zip(a["ids"], b["ids"])) if x != y), None)
+            if k is None:
+                continue
+            gap = b["gaps"][k] if k < len(b["gaps"]) else None
+            tie = gap is not None and gap <= tolerance
+            rows.append({"shape": shape, "probe": i, "token": k, "gap_nats": gap, "near_tie": tie})
+            if not tie:
+                verdict = "DIFFERS"
+            elif verdict == "exact":
+                verdict = "near-tie"
+    return verdict, rows
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("SE_PORT", "8000")))
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--save", help="save this run as parity/NAME.json (default: the engine's digest)")
+    ap.add_argument("--against", default="stock", help="the saved run to compare with (default: stock)")
+    ap.add_argument("--tokens", type=int, default=48)
+    ap.add_argument("--long-sections", type=int, default=24)
+    ap.add_argument("--tolerance", type=float, default=0.5, help="nats between the top two at which a divergence is a near-tie")
+    ap.add_argument("--timeout", type=float, default=300)
+    ap.add_argument("--force", action="store_true", help="run even while the server reports other requests")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    base = f"http://{a.host}:{a.port}"
+    if not listening(a.host, a.port):
+        print(f"parity-check: no server on {a.host}:{a.port}", file=sys.stderr)
+        return 2
+    lease = gpu_lease()
+    if lease:
+        print(f"parity-check: refused: the GPU is reserved ({lease.get('by') or 'a traffic run'}); run it between runs",
+              file=sys.stderr)
+        return 2
+    n = busy(base)
+    if n and not a.force:
+        print(f"parity-check: refused: the server reports {n:g} requests of another client", file=sys.stderr)
+        return 2
+    prompts = all_probes(a.long_sections)
+    digest = hashlib.sha256(json.dumps([prompts, a.tokens]).encode()).hexdigest()[:12]
+    try:
+        now = run_probes(base, prompts, a.tokens, a.timeout)
+    except Exception as e:  # noqa: BLE001
+        print(f"parity-check: failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    OUT.mkdir(parents=True, exist_ok=True)
+    name = a.save or engine_label()
+    record = {"name": name, "engine": engine_label(), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "probes": digest, "tokens": a.tokens, **now}
+    result = {"saved": str(OUT / f"{name}.json"), "against": a.against, "verdict": None, "divergences": []}
+    ref = OUT / f"{a.against}.json"
+    if ref.is_file() and ref.resolve() != (OUT / f"{name}.json").resolve():
+        saved = json.loads(ref.read_text())
+        if saved.get("probes") != digest:
+            print(f"parity-check: {ref} was taken with other probes or token counts; rerun it with this version",
+                  file=sys.stderr)
+            return 2
+        verdict, rows = compare(now, saved, a.tolerance)
+        result.update(verdict=verdict, divergences=rows)
+        record["verdict"], record["against"] = verdict, a.against
+    (OUT / f"{name}.json").write_text(json.dumps(record) + "\n")
+    if a.json:
+        print(json.dumps(result, indent=1))
+    elif result["verdict"] is None:
+        print(f"saved {result['saved']} ({len(prompts)} probes x 2 shapes, {a.tokens} greedy tokens each); nothing to "
+              f"compare with yet: this is the reference (`--against {name}` later).")
+    else:
+        real = [r for r in result["divergences"] if not r["near_tie"]]
+        print(f"{result['verdict']}: {len(prompts)} probes x 2 shapes against {a.against}; "
+              f"{len(result['divergences'])} divergence(s), {len(real)} beyond a near-tie (top-2 gap > {a.tolerance} nats)."
+              + "".join(f"\n  {r['shape']} probe {r['probe']}: token {r['token']}, top-2 gap {r['gap_nats']} nats"
+                        for r in real[:6])
+              + (" The engine computes something else: find the change that does it before any traffic run."
+                 if real else ""))
+    return 1 if result["verdict"] == "DIFFERS" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

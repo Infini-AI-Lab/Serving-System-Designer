@@ -1,0 +1,1606 @@
+#!/usr/bin/env python3
+"""A calibrated replay simulator: price a design, and choose the load, before spending a traffic run on it.
+
+    simulate calibrate M12                     fit a cost model to one filed run; it is saved to explore/sim/M12.json
+    simulate calibrate --details D --metrics R [--name X]   the same from a details.json and its result.json
+    simulate run --from M12 --load 12 [--prefill-scale 0.8] [--decode-scale 0.9] [--pool-tokens N] [--hit-rate 0.9]
+                 [--window 900] [--seed K] [--against M14]
+    simulate ladder --from M12 --loads 8,10,12,14 [--ttft-p90 S] [--decode-p10 TPS]   the safe band and the load to measure
+    simulate price --from M12 --moves decode=0.9[,prefill=0.8,pool=3.2e6,hit=0.92] [--json]
+                                               what a micro-benchmark measured, priced on that run's traffic: the income
+                                               the measured change is worth (`explore bench --moves` calls this)
+    simulate price --from M12 --moves share=0.5[,chunk=4096,order=spf,aging=0.002,cap=24] [--loads 8,12,16]
+                                               a scheduling design: how decode shares the GPU while prefills wait, the
+                                               prefill chunk, the queue order, the running cap; priced at the load step
+    simulate diff M12 M15 [--json]             where the income change from one run to another came from: each part of the
+                                               fitted cost model (prefill, decode, cache) moved alone, replayed on M15's traffic
+    simulate show M12                          the saved calibration (and whether the engine has moved past its build)
+
+What it is. A discrete-event, closed-loop replay of the recorded sessions, with the replay's own rules: lanes, the queue
+of sessions and the point each starts at (from the seed), primers, recorded think gaps (capped), parents waiting for
+their subagents, the idle cap, the window, the drain, aborts at the deadline and the income formula. The server is a
+cost model fitted to one run of yours:
+  prefill  GPU-seconds per uncached token, an attention term that grows with the context (cached prefix included), a
+           cost per cached token (loading it, e.g. from a host tier) and one per request; the shape from requests that
+           prefilled alone, the level fitted so the simulated run matches the requests' mean time to first token;
+  decode   the time per token of each running request as a function of the batch (shape from hw.decode_by_batch, else
+           from the trace), its level fitted to the median decode speed (so step time / that = tokens per step), and
+           the share of the GPU decode keeps while prefills wait (from the trace);
+  queue    chunked prefill of the launch's chunk size, its running-request cap and its queue order; under
+           shortest-prefill-first, whether a chunked prefill runs to its end or each forward reserves room for shorter
+           ones with aging (fitted to the primers' time to first token): the run decides which;
+  cache    LRU over the sessions' shared prefixes, its capacity fitted to the run's measured hit rate.
+
+How a design is priced. Say what it changes as a scale on the fitted costs: "this kernel halves prefill attention, which
+is 40% of prefill" is --prefill-scale 0.8; "decode steps 10% faster" is --decode-scale 0.9; a bigger effective cache is
+--pool-tokens; a cache design that reaches a hit rate is --hit-rate. `run` prints the change beside the calibrated
+engine at the same load.
+
+A scheduling design changes no cost: it changes who waits. Its moves are the queue's own: `share` (the share of the
+GPU decode keeps while prefills wait, fitted from the trace: a stall-free or interleaved step raises it), `chunk` (the
+prefill tokens per forward), `order` (fcfs, spf, lpm), `aging` (shortest-first's credit for waiting) and `cap` (the
+running cap). At a fixed load such a change mostly moves the tails, so its income is priced at the load step: the
+highest load in the safe band with the change against the highest without it, over `--loads` (default: a band around
+the calibrated run's load), converting tail-latency headroom into higher sustainable concurrency. The prediction prices
+a design; it never tests one. Only a traffic run of a changed engine tests a design (CLAUDE.md), and a design is never
+closed, ranked down or filed as tried on a prediction.
+
+How far to trust it. Every prediction prints the calibration error beside it: the fitted model re-simulating the run it
+was fitted on (what it was fitted to matches by construction; the rest are predictions). Income and completions are
+its strongest outputs; the tails (TTFT p90, decode p10) its weakest, so the SLO is judged on them divided by the
+calibration's own ratio, and a load is safe only with that TTFT p90 at most half the SLO: between half and the SLO it is
+at risk (it meets the SLO on the model, but the replay's tail and run-to-run spread make it unsafe to ship), and the
+load `ladder` recommends is the highest in the safe band. Loads, seeds and scales far from that run are extrapolation;
+`--against M<k>` puts a prediction beside a measured run of the same engine build, which is the honest check. Not
+modelled: decode cost growing with context length, mixed prefill-decode batches, retraction, and per-request
+speculative acceptance (one average).
+
+Which build it prices. A calibration prices only the engine build it was fitted on: kernel and scheduler costs change
+with the build, so `run` and `ladder` refuse when the engine now is another build, and `--against` refuses a run of
+another build. Calibrate on a run of the build being priced; a run of that build is what tests it.
+
+Reads explore/memory.json and the traces it filed ($TASK_WORKDIR, default /workspace), the sessions at $SE_SESSIONS
+(default /traffic/*/data/sessions.jsonl.gz) and the traffic's reference.json beside them for prices. Uses no GPU.
+"""
+import argparse
+import bisect
+import collections
+import glob
+import gzip
+import hashlib
+import heapq
+import json
+import math
+import os
+import random
+import shlex
+import sys
+import time
+from array import array
+from pathlib import Path
+
+WORKDIR = Path(os.environ.get("TASK_WORKDIR", "/workspace"))
+STORE = WORKDIR / "explore"
+MEMORY = STORE / "memory.json"
+SIM = STORE / "sim"
+SESSIONS = os.environ.get("SE_SESSIONS", "/traffic/*/data/sessions.jsonl.gz")
+BLOCK = 64
+CAVEAT = ("A prediction prices a design; it never tests one. Only a traffic run of a changed engine tests a design "
+          "(CLAUDE.md): never close, rank down or file a design as tried on this.")
+# The replay's rules when a trace does not carry them (the traffic's reference.json "run" and "scoring").
+RUN_DEFAULTS = {"drain_s": 300, "max_gap_s": 60, "system_idle_cap_s": 10, "start_max_fraction": 0.9,
+                "max_output_tokens": 8192, "context_limit": 262144, "duration_s": 900}
+DEFAULT_CHUNK = 8192            # the engine's chunk when the launch does not name one; the calibration says so
+FIT_ROUNDS = 6
+FIT_TOLERANCE = 0.015
+
+
+def die(msg):
+    print(f"simulate: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+# ------------------------------------------------------------------ the replay's own rules (traffic replay.py)
+
+def h64(*parts):
+    return int.from_bytes(hashlib.sha256("|".join(map(str, parts)).encode()).digest()[:8], "little")
+
+
+def plan_trajectory(sessions, seed, position, start_fraction):
+    """Queue position -> (session index, start request index), exactly as the replay draws it."""
+    rng = random.Random(h64(seed, "queue", position))
+    s = rng.randrange(len(sessions))
+    reqs = sessions[s]["requests"]
+    main = [i for i, r in enumerate(reqs) if sessions[s]["streams"][r["stream"]]["kind"] == "main"]
+    horizon = max(1, int(len(main) * start_fraction))
+    return s, main[rng.randrange(horizon)]
+
+
+def block_keys(session, idx, memo):
+    """Block keys of request idx's prompt: the first `keep` keys of its base, then `add` fresh ones."""
+    chain, i = [], idx
+    while i is not None and i not in memo:
+        chain.append(i)
+        i = session["requests"][i]["base"]
+    for j in reversed(chain):
+        r = session["requests"][j]
+        prefix = memo[r["base"]][:r["keep"]] if r["base"] is not None else array("q")
+        memo[j] = prefix + array("q", (j * 100_000 + k for k in range(r["add"])))
+    return memo[idx]
+
+
+def sessions_path():
+    for path in sorted(glob.glob(SESSIONS)):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def load_sessions():
+    path = sessions_path()
+    if not path:
+        die(f"no sessions file at {SESSIONS} (set SE_SESSIONS)")
+    with gzip.open(path, "rt") as f:
+        return [json.loads(line) for line in f], path
+
+
+def percentile(values, p):
+    if not values:
+        return None
+    v = sorted(values)
+    k = (len(v) - 1) * p / 100.0
+    lo, hi = int(k), min(int(k) + 1, len(v) - 1)
+    return v[lo] + (v[hi] - v[lo]) * (k - lo)
+
+
+# ------------------------------------------------------------------ the prefix cache
+
+class PrefixCache:
+    """LRU over 64-token blocks of each trajectory's prompts. A lookup and an insert touch a prompt's blocks from the
+    leaf back to the root, so a prefix is always newer than what extends it: eviction takes leaves first, and what is
+    resident along any prompt is a prefix of it."""
+
+    def __init__(self, blocks=None):
+        self.cap = blocks
+        self.lru = collections.OrderedDict()
+
+    def match(self, keys, touch=True):
+        lru, n = self.lru, 0
+        for k in keys:
+            if k not in lru:
+                break
+            n += 1
+        if touch:
+            for i in range(n - 1, -1, -1):
+                lru.move_to_end(keys[i])
+        return n
+
+    def insert(self, keys):
+        lru = self.lru
+        for i in range(len(keys) - 1, -1, -1):
+            k = keys[i]
+            if k in lru:
+                lru.move_to_end(k)
+            else:
+                lru[k] = None
+        if self.cap is not None:
+            while len(lru) > self.cap:
+                lru.popitem(last=False)
+
+
+def global_keys(position, keys):
+    base = position * 10 ** 12
+    return [base + k for k in keys]
+
+
+# ------------------------------------------------------------------ the simulator
+
+class Req:
+    __slots__ = ("traj", "idx", "primer", "lane", "t_send", "n_prompt", "max_tokens", "keys", "est_cached", "cached",
+                 "pos", "left", "dleft", "t_first", "t_last", "admitted")
+
+
+class Traj:
+    __slots__ = ("position", "si", "session", "start", "t0", "remaining", "scheduled", "done", "last_of_stream", "memo",
+                 "lane")
+
+    def __init__(self, position, si, session, start, t0):
+        self.position, self.si, self.session, self.start, self.t0 = position, si, session, start, t0
+        reqs = session["requests"]
+        members = range(start + 1, len(reqs))
+        self.remaining = set(members)
+        self.last_of_stream = {}
+        for i in members:
+            self.last_of_stream[reqs[i]["stream"]] = i
+        self.scheduled, self.done, self.memo, self.lane = set(), {}, {}, None
+
+
+def simulate(cal, sessions, load, seed=None, window=None, prefill_scale=1.0, decode_scale=1.0, pool_tokens=None,
+             hit_rate=None, keep_records=False, aging_override=None, chunk_override=None, policy_override=None,
+             share_override=None, cap_override=None):
+    """One closed-loop replay at `load` lanes on the calibrated costs. Deterministic in its arguments. The *_override
+    arguments are a scheduling design's moves (`price --moves share=,chunk=,order=,cap=`): the queue as it would run."""
+    run = {**RUN_DEFAULTS, **(cal.get("run") or {})}
+    seed = cal["source"]["seed"] if seed is None else seed
+    window = float(window or cal["source"]["window_s"] or run["duration_s"])
+    drain, gap_cap, idle_cap = float(run["drain_s"]), float(run["max_gap_s"]), float(run["system_idle_cap_s"])
+    grace = float(run.get("abort_grace_s", drain))
+    pf, dc, cc = cal["prefill"], cal["decode"], cal["cache"]
+    alpha, beta, gamma, delta = (pf.get(k, 0.0) * prefill_scale for k in ("alpha", "beta", "gamma", "delta"))
+    d0, d1 = dc["d0"] * decode_scale, dc["d1"] * decode_scale
+    chunk = int(chunk_override or pf.get("chunk") or DEFAULT_CHUNK)
+    policy = policy_override or pf.get("policy") or "fcfs"
+    # shortest-first as the run showed it, or, moved to it from another order, as the stock policy runs it: each forward
+    # reserves room for waiting prefills shorter than the chunked one's rest
+    reserve = pf.get("queue") == "reserve" if (pf.get("policy") == "spf" or policy != "spf") else True
+    aging = float(pf.get("aging") or 0.0) if aging_override is None else aging_override
+    max_running = cc.get("max_running") if cap_override is None else int(cap_override)
+    kv_tokens = cc.get("kv_tokens")
+    overhead = int(cal.get("overhead_tokens") or 0)
+    if hit_rate is not None:
+        cache = PrefixCache(None)
+        hit_scale = min(1.0, hit_rate / max(1e-9, cc.get("infinite_hit") or 1.0))
+    else:
+        cap = pool_tokens if pool_tokens is not None else cc.get("capacity_tokens")
+        cache = PrefixCache(None if cap is None else max(1, int(cap // BLOCK)))
+        hit_scale = None
+    t_end, deadline = window, window + drain
+
+    heap, seq, lanes = [], [0], {}
+    state = {"position": 0, "inflight": 0, "now": 0.0}
+    out = []                                                       # finished or aborted requests
+
+    def push(when, traj, idx, primer=False):
+        seq[0] += 1
+        traj.scheduled.add(idx)
+        heapq.heappush(heap, (when, seq[0], traj, idx, primer))
+
+    def start_lane(lane, now):
+        position = state["position"]
+        state["position"] += 1
+        si, start = plan_trajectory(sessions, seed, position, run["start_max_fraction"])
+        traj = Traj(position, si, sessions[si], start, now)
+        traj.lane = lane
+        lanes[lane] = traj
+        push(now, traj, start, primer=True)
+
+    def ready_time(traj, idx):
+        r = traj.session["requests"][idx]
+        after = r["after"]
+        if after is not None and after >= traj.start:
+            if after not in traj.done:
+                return None
+            when = traj.done[after] + min(r["gap_s"], gap_cap)
+        else:
+            start_s = traj.session["requests"][traj.start]["start_s"]
+            when = traj.t0 + min(max(0.0, r["start_s"] - start_s), gap_cap)
+        for stream in r["waits_for"]:
+            last = traj.last_of_stream.get(stream)
+            if last is not None and last < idx:
+                if last not in traj.done:
+                    return None
+                when = max(when, traj.done[last])
+        return when
+
+    def complete(req, now):
+        req.t_last = now
+        state["inflight"] -= 1
+        out.append(req)
+        traj = req.traj
+        traj.done[req.idx] = now
+        traj.remaining.discard(req.idx)
+        if now < t_end:
+            for j in list(traj.remaining):
+                if j in traj.scheduled:
+                    continue
+                when = ready_time(traj, j)
+                if when is not None:
+                    push(when, traj, j)
+            if not traj.remaining and lanes.get(traj.lane) is traj:
+                start_lane(traj.lane, now)
+        if state["inflight"] == 0 and heap and heap[0][0] > now + idle_cap:
+            shift = heap[0][0] - (now + idle_cap)
+            heap[:] = [(w - shift, *rest) for (w, *rest) in heap]
+            heapq.heapify(heap)
+
+    waiting, running = [], []
+    chunked = [None]
+    gpu = {"prefill": 0.0, "decode": 0.0, "batch_s": 0.0}
+    kv_used = [0]
+
+    def send(traj, idx, primer, when):
+        r = Req()
+        session = traj.session
+        keys = block_keys(session, idx, traj.memo)
+        r.traj, r.idx, r.primer, r.lane, r.t_send = traj, idx, primer, traj.lane, when
+        r.n_prompt = overhead + BLOCK * len(keys)
+        r.keys = global_keys(traj.position, keys)
+        if primer:
+            r.max_tokens = 1
+        else:
+            o = min(session["requests"][idx]["out"], run["max_output_tokens"])
+            r.max_tokens = max(1, min(o, run["context_limit"] - r.n_prompt))
+        r.est_cached = BLOCK * cache.match(r.keys, touch=False)
+        r.cached = r.pos = r.left = r.dleft = 0
+        r.t_first = r.t_last = None
+        r.admitted = False
+        state["inflight"] += 1
+        waiting.append(r)
+
+    def pump(now):
+        while heap and heap[0][0] <= now:
+            when, _, traj, idx, primer = heapq.heappop(heap)
+            if when < t_end:
+                send(traj, idx, primer, when)
+
+    def work(r, now):
+        """What a shortest-first queue sorts by: the prefill left, less what waiting has earned (aging)."""
+        return (r.left if r.admitted else r.n_prompt - r.est_cached) - aging * (now - r.t_send)
+
+    def order(rs, now):
+        if policy == "spf":
+            return sorted(rs, key=lambda r: (work(r, now), r.t_send))
+        if policy == "lpm":
+            return sorted(rs, key=lambda r: (-r.est_cached, r.t_send))
+        return sorted(rs, key=lambda r: r.t_send)
+
+    def admit(r):
+        n = cache.match(r.keys)
+        cached = BLOCK * n
+        if hit_scale is not None:
+            cached = BLOCK * int(n * hit_scale)
+        cached = min(cached, r.n_prompt - 1)       # the engine computes at least the last token
+        r.cached = r.pos = cached
+        r.left = r.n_prompt - cached
+        r.admitted = True
+        kv_used[0] += r.n_prompt + r.max_tokens
+
+    def prefill_forward(now):
+        """One chunked-prefill forward: the chunked request first, then new ones in policy order, up to `chunk` tokens.
+        Shortest-prefill-first reserves room in the forward for waiting prefills shorter than the chunked one's rest."""
+        budget, cost, pieces = chunk, 0.0, []
+        queue, c = order(waiting, now), chunked[0]
+        if c and policy == "spf" and reserve:
+            short, reserved, rest = [], 0, work(c, now)
+            for r in queue:
+                charge = -(-(r.n_prompt - r.est_cached) // BLOCK) * BLOCK
+                if work(r, now) >= rest or reserved + charge > budget - BLOCK:
+                    break
+                short.append(r)
+                reserved += charge
+            cands = short + [c] + queue[len(short):]
+        else:
+            cands = ([c] if c else []) + queue
+        chunked[0] = None
+        for r in cands:
+            if budget <= 0:
+                break
+            if not r.admitted:
+                busy = len(running) + len(pieces)
+                if max_running and busy >= max_running:
+                    break
+                if kv_tokens and kv_used[0] + r.n_prompt + r.max_tokens > kv_tokens and (running or pieces):
+                    break
+                waiting.remove(r)
+                admit(r)
+            n = min(budget, r.left)
+            cost += alpha * n + beta * n * (r.pos + n / 2) + (gamma + delta * r.cached if r.pos == r.cached else 0.0)
+            r.pos += n
+            r.left -= n
+            budget -= n
+            pieces.append(r)
+            if r.left > 0:
+                chunked[0] = r
+        if not pieces:
+            return None
+        now += cost
+        gpu["prefill"] += cost
+        for r in pieces:
+            if r.left > 0:
+                continue
+            r.t_first = now
+            cache.insert(r.keys)
+            if r.max_tokens <= 1:
+                kv_used[0] -= r.n_prompt + r.max_tokens
+                complete(r, now)
+            else:
+                r.dleft = float(r.max_tokens - 1)
+                running.append(r)
+        return now
+
+    for lane in range(load):
+        start_lane(lane, 0.0)
+    now, credit = 0.0, 0.0
+    share = min(0.95, max(0.0, (dc.get("share") or 0.0) if share_override is None else share_override))   # decode's share of the GPU while prefill also waits
+    while now < deadline:
+        pump(now)
+        contended = bool(running and (waiting or chunked[0]))
+        if not contended:
+            credit = 0.0
+        if (waiting or chunked[0]) and not (contended and credit > 0):
+            later = prefill_forward(now)
+            if later is not None:
+                if running and share > 0:
+                    credit += (later - now) * share / (1.0 - share)
+                now = later
+                continue
+        if running:
+            b = len(running)
+            tau = d0 + d1 * b
+            t_fin = now + min(r.dleft for r in running) * tau
+            t_next = heap[0][0] if heap and heap[0][0] < t_end else math.inf
+            until = min(t_fin, t_next, deadline)
+            if contended and credit > 0:
+                until = min(until, now + max(credit, tau))
+                credit -= until - now
+            if until <= now:
+                until = min(t_fin, deadline)
+            dt = until - now
+            step = dt / tau
+            gpu["decode"] += dt
+            gpu["batch_s"] += dt * b
+            now = until
+            done = []
+            for r in running:
+                r.dleft -= step
+                if r.dleft <= 1e-6:
+                    done.append(r)
+            for r in done:
+                running.remove(r)
+                kv_used[0] -= r.n_prompt + r.max_tokens
+                complete(r, now)
+            continue
+        if waiting:                       # nothing runs and the head does not fit: the engine admits it anyway
+            r = order(waiting, now)[0]
+            waiting.remove(r)
+            admit(r)
+            chunked[0] = r
+            continue
+        if heap and heap[0][0] < t_end:
+            now = max(now, heap[0][0])
+            continue
+        break
+    aborted = [r for r in waiting + running + ([chunked[0]] if chunked[0] else [])]
+    return score(cal, out, aborted, load, window, grace, gpu, max(now, 0.0), keep_records)
+
+
+def score(cal, finished, aborted, load, window, grace, gpu, ended, keep_records):
+    price, gpus = cal["prices"], cal.get("gpus") or 1
+    counted = [r for r in finished if not r.primer]
+    lost = [r for r in aborted if not r.primer and r.t_send < window - grace]
+    in_tok = sum(r.n_prompt for r in counted)
+    cached = sum(r.cached for r in counted)
+    out_tok = sum(r.max_tokens for r in counted)
+    usd = ((in_tok - cached) * price["input"] + cached * price["cached_input"] + out_tok * price["output"]) / 1e6
+    ttfts = [r.t_first - r.t_send for r in counted]
+    every_ttft = [r.t_first - r.t_send for r in finished]
+    tps = [(r.max_tokens - 1) / (r.t_last - r.t_first) for r in counted if r.max_tokens >= 2 and r.t_last > r.t_first]
+    busy = gpu["prefill"] + gpu["decode"]
+    res = {"load": load, "window_s": window, "income": round(usd / (gpus * window / 3600.0), 4),
+           "completed": len(counted), "failed": len(lost), "cache_hit": round(cached / max(1, in_tok), 4),
+           "ttft_p50_s": rnd(percentile(ttfts, 50), 3), "ttft_p90_s": rnd(percentile(ttfts, 90), 3),
+           "ttft_mean_all_s": rnd(sum(every_ttft) / len(every_ttft), 3) if every_ttft else None,
+           "ttft_mean_req_s": rnd(sum(ttfts) / len(ttfts), 4) if ttfts else None,
+           "ttft_mean_primer_s": mean_or_none([r.t_first - r.t_send for r in finished if r.primer], 3),
+           "decode_p10_tps": rnd(percentile(tps, 10), 2), "decode_p50_tps": rnd(percentile(tps, 50), 2),
+           "input_tokens": in_tok, "cached_tokens": cached, "output_tokens": out_tok,
+           "gpu_prefill_s": round(gpu["prefill"], 1), "gpu_decode_s": round(gpu["decode"], 1),
+           "gpu_idle_s": round(max(0.0, ended - busy), 1),
+           "prefill_share": round(gpu["prefill"] / busy, 4) if busy else None,
+           "mean_decode_batch": round(gpu["batch_s"] / gpu["decode"], 2) if gpu["decode"] else None}
+    if keep_records:
+        res["records"] = [{"position": r.traj.position, "session": r.traj.si, "request": r.idx, "primer": r.primer,
+                           "lane": r.lane, "input_tokens": r.n_prompt, "max_tokens": r.max_tokens, "t_send": r.t_send,
+                           "t_first": r.t_first, "t_last": r.t_last, "t_done": r.t_last, "cached_tokens": r.cached,
+                           "reported_output_tokens": r.max_tokens, "output_tokens": r.max_tokens, "ok": True,
+                           "error": None} for r in finished]
+        res["records"] += [{"position": r.traj.position, "session": r.traj.si, "request": r.idx, "primer": r.primer,
+                            "lane": r.lane, "input_tokens": r.n_prompt, "max_tokens": r.max_tokens, "t_send": r.t_send,
+                            "t_first": r.t_first, "t_last": r.t_last, "cached_tokens": 0, "ok": False, "aborted": True,
+                            "error": "aborted at the drain deadline"} for r in aborted]
+    return res
+
+
+def mean_or_none(values, n):
+    return round(sum(values) / len(values), n) if len(values) >= 3 else None
+
+
+def rnd(x, n):
+    return None if x is None else round(x, n)
+
+
+# ------------------------------------------------------------------ reading a filed run
+
+def memory():
+    try:
+        return json.loads(MEMORY.read_text())
+    except (OSError, ValueError):
+        die(f"no design manager at {MEMORY} (set TASK_WORKDIR, or pass --details and --metrics)")
+
+
+def reroot(path):
+    """A path filed inside the engagement, found wherever its workspace is now."""
+    if not path:
+        return None
+    p = Path(path)
+    if p.exists():
+        return p
+    parts = p.parts
+    if "workspace" in parts:
+        alt = WORKDIR.joinpath(*parts[parts.index("workspace") + 1:])
+        if alt.exists():
+            return alt
+    return None
+
+
+def read_json(path):
+    path = Path(path)
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt") as f:
+        return json.load(f)
+
+
+def measurement(mid, mem=None):
+    mem = mem or memory()
+    m = next((x for x in mem.get("measurements", []) if x.get("id") == mid), None)
+    if not m:
+        die(f"{mid} is not a filed run (explore list --kind run)")
+    trace = reroot(m.get("trace")) or reroot(STORE / "traces" / f"{mid}.json.gz")
+    if not trace:
+        die(f"{mid} has no per-request trace filed (its details.json was missing)")
+    result = reroot(m.get("path"))
+    metrics = None
+    if result:
+        try:
+            metrics = read_json(result).get("metrics")
+        except (OSError, ValueError):
+            metrics = None
+    # Later runs of the same variant overwrite the variant directory's result.json, so read income, seed, load,
+    # and window duration from the immutable measurement record alongside its archived per-run trace.
+    if metrics and m.get("income") and abs(float(metrics.get("income_per_gpu_hour") or 0) - float(m["income"])) > 0.005 * float(m["income"]):
+        metrics = None
+    command = ""
+    snaps = [s for s in mem.get("snapshots", []) if s.get("serve") == m.get("serve")]
+    if snaps:
+        command = snaps[-1].get("command") or ""
+    return m, read_json(trace), metrics, command, str(trace)
+
+
+def launch_settings(command, changed):
+    """Chunk, running cap and waiting-queue order from the launch command (or the run's changed flags)."""
+    words = []
+    try:
+        words = shlex.split(command or "")
+    except ValueError:
+        words = (command or "").split()
+    for c in changed or []:
+        words += c.split()
+
+    def value(flag):
+        got = None
+        for i, w in enumerate(words):
+            if w == flag and i + 1 < len(words):
+                got = words[i + 1]
+            elif w.startswith(flag + "="):
+                got = w.split("=", 1)[1]
+        return got
+
+    def integer(flag):
+        try:
+            return int(float(value(flag)))
+        except (TypeError, ValueError):
+            return None
+
+    chunk, cap = integer("--chunked-prefill-size"), integer("--max-prefill-tokens")
+    sizes = [x for x in (chunk, cap) if x and x > 0]
+    policy = (value("--schedule-policy") or "fcfs").lower()
+    policy = "spf" if "shortest" in policy else "lpm" if policy in ("lpm", "dfs-weight") else "fcfs"
+    return {"chunk": min(sizes) if sizes else None, "max_running": integer("--max-running-requests"),
+            "policy": policy}
+
+
+def find_reference(explicit, sessions_file):
+    for c in ([explicit] if explicit else []) + ([str(Path(sessions_file).parent.parent / "reference.json")]
+                                                   if sessions_file else []) + sorted(glob.glob("/traffic/*/reference.json")):
+        if c and os.path.isfile(c):
+            try:
+                return read_json(c), c
+            except (OSError, ValueError):
+                continue
+    return None, None
+
+
+def measured_stats(records, window, grace):
+    ok = [r for r in records if r.get("ok") and r.get("t_first") is not None and r.get("t_last") is not None]
+    counted = [r for r in ok if not r.get("primer")]
+    t0 = min((r["t_send"] for r in records), default=0.0)
+    lost = [r for r in records if not r.get("primer") and not r.get("ok")
+            and not (r.get("aborted") and r["t_send"] - t0 >= window - grace)]
+    out = lambda r: r.get("output_tokens") or r.get("reported_output_tokens") or r.get("max_tokens") or 0
+    in_tok = sum(r["input_tokens"] for r in counted)
+    cached = sum(min(max(0, r.get("cached_tokens") or 0), r["input_tokens"]) for r in counted)
+    ttfts = [r["t_first"] - r["t_send"] for r in counted]
+    every = [r["t_first"] - r["t_send"] for r in ok]
+    tps = [(out(r) - 1) / (r["t_last"] - r["t_first"]) for r in counted if out(r) >= 2 and r["t_last"] > r["t_first"]]
+    return {"completed": len(counted), "failed": len(lost), "cache_hit": round(cached / max(1, in_tok), 4),
+            "input_tokens": in_tok, "cached_tokens": cached, "output_tokens": sum(out(r) for r in counted),
+            "ttft_p50_s": rnd(percentile(ttfts, 50), 3), "ttft_p90_s": rnd(percentile(ttfts, 90), 3),
+            "ttft_mean_all_s": rnd(sum(every) / len(every), 3) if every else None,
+            "ttft_mean_req_s": rnd(sum(ttfts) / len(ttfts), 4) if ttfts else None,
+            "ttft_mean_primer_s": mean_or_none([r["t_first"] - r["t_send"] for r in ok if r.get("primer")], 3),
+            "decode_p10_tps": rnd(percentile(tps, 10), 2), "decode_p50_tps": rnd(percentile(tps, 50), 2)}
+
+
+# ------------------------------------------------------------------ fitting
+
+def trace_keys(records, sessions):
+    """Each record's block keys, and the prompt tokens outside the blocks (chat framing); refuses a mismatched corpus."""
+    memos, keys, extra = {}, {}, []
+    for i, r in enumerate(records):
+        try:
+            session = sessions[r["session"]]
+            k = block_keys(session, r["request"], memos.setdefault(r["position"], {}))
+        except (IndexError, KeyError, TypeError):
+            continue
+        keys[i] = global_keys(r["position"], k)
+        extra.append(r["input_tokens"] - BLOCK * len(k))
+    if not extra:
+        die("no record of the trace matches a session: is SE_SESSIONS the corpus this run replayed?")
+    common, count = collections.Counter(extra).most_common(1)[0]
+    if count < 0.9 * len(extra) or common < 0:
+        die(f"the trace's prompt lengths do not follow these sessions ({count}/{len(extra)} agree): "
+            "is SE_SESSIONS the corpus this run replayed?")
+    return keys, common
+
+
+def replay_hit(records, keys, cap_tokens):
+    """The recorded requests in their order, against an LRU of cap_tokens: their hit rate. Lookups at send, inserts at
+    the first token, as the engine fills its cache."""
+    cache = PrefixCache(None if cap_tokens is None else max(1, int(cap_tokens // BLOCK)))
+    events = []
+    for i, r in enumerate(records):
+        if i in keys and r.get("t_first") is not None:
+            events.append((r["t_send"], 0, i))
+            events.append((r["t_first"], 1, i))
+    events.sort()
+    hit = total = 0
+    for _, kind, i in events:
+        if kind == 0:
+            n = cache.match(keys[i])
+            if not records[i].get("primer") and records[i].get("ok"):
+                hit += min(BLOCK * n, records[i]["input_tokens"])
+                total += records[i]["input_tokens"]
+        else:
+            cache.insert(keys[i])
+    return hit / max(1, total)
+
+
+def fit_capacity(records, keys, measured):
+    infinite = replay_hit(records, keys, None)
+    if measured >= infinite - 0.002:
+        return None, infinite, infinite
+    lo, hi = 1e4, 1e4
+    while replay_hit(records, keys, hi) < measured and hi < 1e10:
+        hi *= 4
+    for _ in range(14):
+        mid = math.sqrt(lo * hi)
+        if replay_hit(records, keys, mid) < measured:
+            lo = mid
+        else:
+            hi = mid
+    return int(hi), infinite, replay_hit(records, keys, hi)
+
+
+def nnls(rows, ys):
+    """Least squares with non-negative coefficients, by trying every subset of columns (there are four)."""
+    k = len(rows[0])
+    best = None
+    for mask in range(1, 1 << k):
+        cols = [j for j in range(k) if mask >> j & 1]
+        a = [[sum(r[p] * r[q] for r in rows) for q in cols] for p in cols]
+        b = [sum(r[p] * y for r, y in zip(rows, ys)) for p in cols]
+        sol = solve(a, b)
+        if sol is None or any(x < 0 for x in sol):
+            continue
+        coef = [0.0] * k
+        for j, x in zip(cols, sol):
+            coef[j] = x
+        err = sum((sum(c * v for c, v in zip(coef, r)) - y) ** 2 for r, y in zip(rows, ys))
+        if best is None or err < best[0]:
+            best = (err, coef)
+    return best[1] if best else [0.0] * k
+
+
+def solve(a, b):
+    n = len(b)
+    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(m[r][c]))
+        if abs(m[p][c]) < 1e-300:
+            return None
+        m[c], m[p] = m[p], m[c]
+        for r in range(n):
+            if r != c:
+                f = m[r][c] / m[c][c]
+                m[r] = [x - f * y for x, y in zip(m[r], m[c])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def overlaps(spans, t0, t1):
+    """Seconds of [t0, t1] covered by the union of spans (sorted, merged)."""
+    cover = 0.0
+    i = bisect.bisect_left(spans, (t0, -math.inf)) - 1
+    for a, b in spans[max(0, i):]:
+        if a >= t1:
+            break
+        cover += max(0.0, min(b, t1) - max(a, t0))
+    return cover
+
+
+def merged(spans):
+    out = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def prefill_shape(records):
+    """Prefill cost shape from requests that waited for their first token alone: TTFT = gamma + alpha*u + beta*u*(c+u/2)."""
+    ok = [r for r in records if r.get("ok") and r.get("t_first") is not None]
+    waits = [(r["t_send"], r["t_first"]) for r in ok]
+    rows, ys = [], []
+    for i, r in enumerate(ok):
+        u = r["input_tokens"] - min(r.get("cached_tokens") or 0, r["input_tokens"])
+        if u < 256:
+            continue
+        a, b = waits[i]
+        if all(j == i or y <= a or x >= b for j, (x, y) in enumerate(waits)):
+            c = r["input_tokens"] - u
+            rows.append((1.0, float(u), u * (c + u / 2.0), float(c)))
+            ys.append(b - a)
+    if len(rows) >= 8:
+        g, al, be, de = nnls(rows, ys)
+        if al > 0 or be > 0:
+            return {"alpha": al, "beta": be, "gamma": g, "delta": de, "samples": len(rows),
+                    "from": "requests that prefilled alone"}
+    per = sorted((r["t_first"] - r["t_send"]) / max(1, r["input_tokens"] - (r.get("cached_tokens") or 0))
+                 for r in ok if r["input_tokens"] - (r.get("cached_tokens") or 0) >= 1024)
+    alpha = percentile(per, 10) if per else 1e-4
+    return {"alpha": alpha, "beta": 0.0, "gamma": 0.0, "delta": 0.0, "samples": len(rows),
+            "from": "too few requests prefilled alone: one cost per uncached token, its level fitted"}
+
+
+def decode_points(records):
+    """Each decoding request: (mean batch over its decode, share of it with a prefill pending, tokens/s, tokens)."""
+    ok = [r for r in records if r.get("ok") and not r.get("primer") and r.get("t_first") is not None]
+    out = lambda r: r.get("output_tokens") or r.get("max_tokens") or 0
+    waits = merged([(r["t_send"], r["t_first"]) for r in records
+                    if r.get("t_first") is not None and r["t_first"] > r["t_send"]])
+    spans = sorted((r["t_first"], r["t_last"]) for r in ok if out(r) >= 2 and r["t_last"] > r["t_first"])
+    pts = []
+    for r in ok:
+        n, a, b = out(r), r["t_first"], r["t_last"]
+        if n < 8 or b <= a:
+            continue
+        batch = sum(max(0.0, min(y, b) - max(x, a)) for x, y in spans) / (b - a)
+        pts.append((batch, overlaps(waits, a, b) / (b - a), (n - 1) / (b - a), n))
+    return pts
+
+
+def fit_share(pts, d0, d1):
+    """Decode's share of the GPU while a prefill is pending: tokens/s x step time falls linearly in the pending share,
+    from 1/level with nothing pending to share/level with a prefill always pending."""
+    rows = [(f, tps * (d0 + d1 * b), n) for b, f, tps, n in pts]
+    sw = sum(w for _, _, w in rows)
+    mx = sum(x * w for x, _, w in rows) / sw
+    my = sum(y * w for _, y, w in rows) / sw
+    sxx = sum(w * (x - mx) ** 2 for x, _, w in rows)
+    if sxx <= 1e-9:
+        return 0.0
+    slope = sum(w * (x - mx) * (y - my) for x, y, w in rows) / sxx
+    c0 = my - slope * mx
+    return 0.0 if c0 <= 0 else min(0.95, max(0.0, 1.0 + slope / c0))
+
+
+def decode_shape(records, by_batch):
+    """Seconds per decode step as a function of the running batch (from the counters when filed, else from the trace),
+    and how much decode runs while a prefill waits (from the trace)."""
+    pts = decode_points(records)
+    if len(pts) < 4:
+        die("too few decoding requests in this trace to fit a decode cost")
+    rows = [(x["batch"], x["step_ms"] / 1000.0, x.get("samples") or 1) for x in by_batch or []
+            if x.get("batch") and x.get("step_ms")]
+    if len({b for b, _, _ in rows}) >= 2:
+        d0, d1 = weighted_line(rows)
+        share = fit_share(pts, d0, d1)
+        return {"d0": d0, "d1": max(0.0, d1), "share": round(share, 3), "from": "hw.decode_by_batch",
+                "batches": [min(b for b, _, _ in rows), max(b for b, _, _ in rows)]}
+    d0, d1, share = 1.0, 0.0, 0.0
+    for _ in range(3):                       # the share with this shape, then the shape with this share
+        share = fit_share(pts, d0, d1)
+        line = [(b, (1.0 - f * (1.0 - share)) / tps, n) for b, f, tps, n in pts]
+        d0, d1 = weighted_line(line)
+        if d0 <= 0:
+            d0, d1 = sum(t * w for _, t, w in line) / sum(w for _, _, w in line), 0.0
+    return {"d0": d0, "d1": max(0.0, d1), "share": round(share, 3), "from": "the trace (decode speed by batch)",
+            "batches": [round(min(p[0] for p in pts), 1), round(max(p[0] for p in pts), 1)]}
+
+
+def weighted_line(pts):
+    sw = sum(w for _, _, w in pts)
+    mx = sum(x * w for x, _, w in pts) / sw
+    my = sum(y * w for _, y, w in pts) / sw
+    sxx = sum(w * (x - mx) ** 2 for x, _, w in pts)
+    slope = sum(w * (x - mx) * (y - my) for x, y, w in pts) / sxx if sxx > 0 else 0.0
+    if slope < 0:
+        slope = 0.0
+    return my - slope * mx, slope
+
+
+AGING0 = 4096.0                 # tokens/s: where the fit of a shortest-first queue's aging starts
+
+
+def scaled(cal, la, lg, ld):
+    """The calibration with its prefill costs times e^la, a shortest-first queue's aging AGING0 x e^lg, decode e^ld."""
+    pf, dc = dict(cal["prefill"]), dict(cal["decode"])
+    for k in ("alpha", "beta", "gamma", "delta"):
+        pf[k] = pf.get(k, 0.0) * math.exp(la)
+    if pf.get("policy") == "spf" and pf.get("queue") == "reserve":
+        pf["aging"] = AGING0 * math.exp(lg)
+    dc["d0"], dc["d1"] = dc["d0"] * math.exp(ld), dc["d1"] * math.exp(ld)
+    return {**cal, "prefill": pf, "decode": dc}
+
+
+def check_prices(ref_prices, totals, usd, explicit):
+    """The prices that reproduce the run's income: the traffic's own, or a common scale of them when they do not."""
+    prices = dict(ref_prices)
+    if explicit:
+        return prices, "given on the command line"
+    if not usd:
+        return prices, "the traffic's reference.json (not checked: the run's income in USD is not filed)"
+    est = ((totals["input_tokens"] - totals["cached_tokens"]) * prices["input"] + totals["cached_tokens"]
+           * prices["cached_input"] + totals["output_tokens"] * prices["output"]) / 1e6
+    if est and abs(est / usd - 1) > 0.01:
+        k = usd / est
+        prices = {key: v * k for key, v in prices.items() if isinstance(v, (int, float))}
+        return prices, (f"the reference.json found disagrees with the run's income by {est / usd - 1:+.1%}: scaled to fit "
+                        "(pass --reference with this task's traffic reference.json, or --prices)")
+    return prices, f"the traffic's reference.json, which reproduces the run's income ({est / usd - 1:+.2%})"
+
+
+def error_row(pred, meas):
+    out = {}
+    for k in ("income", "completed", "cache_hit", "ttft_p90_s", "decode_p10_tps", "ttft_p50_s", "decode_p50_tps"):
+        p, m = pred.get(k), meas.get(k)
+        out[k] = None if p is None or not m else round(p / m - 1, 4)
+    return out
+
+
+def calibrate(name, details, metrics, sessions, sessions_file, m=None, command="", reference=None, prices_arg=None,
+              trace_path=None, quiet=False, engine=None):
+    records = details.get("records") or []
+    run = {**RUN_DEFAULTS, **(details.get("run") or {})}
+    ref, ref_path = find_reference(reference, sessions_file)
+    if ref:
+        run.setdefault("abort_grace_s", (ref.get("scoring") or {}).get("abort_grace_s", run["drain_s"]))
+    metrics = metrics or {}
+    window = float(metrics.get("window_seconds") or metrics.get("duration_s") or (m or {}).get("window_s")
+                   or run["duration_s"])
+    seed = metrics.get("seed", (m or {}).get("seed", run.get("seed")))
+    load = metrics.get("concurrency") or (m or {}).get("load") or len({r.get("lane") for r in records})
+    gpus = metrics.get("gpus") or 1
+    grace = float(run.get("abort_grace_s", run["drain_s"]))
+    meas = measured_stats(records, window, grace)
+    usd = metrics.get("income_usd") or ((m or {}).get("income") or 0) * gpus * window / 3600.0 or None
+    if prices_arg:
+        pi, pc, po = (float(x) for x in prices_arg.split(","))
+        ref_prices = {"input": pi, "cached_input": pc, "output": po}
+    elif ref and ref.get("pricing_usd_per_million_tokens"):
+        ref_prices = {k: ref["pricing_usd_per_million_tokens"][k] for k in ("input", "cached_input", "output")}
+    elif usd:
+        ref_prices = {"input": 1.0, "cached_input": 1.0, "output": 1.0}
+    else:
+        die("no prices: pass --reference with the traffic's reference.json, or --prices in,cached,out")
+    prices, price_note = check_prices(ref_prices, meas, usd, bool(prices_arg))
+    meas["income"] = round(usd / (gpus * window / 3600.0), 4) if usd else (m or {}).get("income")
+    keys, overhead = trace_keys(records, sessions)
+    cap, infinite, got = fit_capacity(records, keys, meas["cache_hit"])
+    hw = (m or {}).get("hw") or {}
+    launch = launch_settings(command, (m or {}).get("changed"))
+    pf = prefill_shape(records)
+    dc = decode_shape(records, hw.get("decode_by_batch"))
+    cal = {"name": name, "made": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "source": {"id": name, "trace": trace_path, "seed": seed, "load": load, "window_s": window,
+                      "engine": (m or {}).get("engine") or engine, "serve": (m or {}).get("serve"), "measured": meas},
+           "run": run, "prices": prices, "price_note": price_note, "reference": ref_path, "gpus": gpus,
+           "overhead_tokens": overhead, "slo": details.get("slo") or {},
+           "prefill": {**pf, "chunk": launch["chunk"], "chunk_from": "the launch" if launch["chunk"] else
+                       f"not in the launch: the default {DEFAULT_CHUNK} assumed", "policy": launch["policy"]},
+           "decode": dc,
+           "cache": {"capacity_tokens": cap, "infinite_hit": round(infinite, 4), "replayed_hit": round(got, 4),
+                     "kv_tokens": (hw.get("cache") or {}).get("pool_tokens"), "max_running": launch["max_running"]}}
+    def fit(cal):
+        # Fit by simulating the run itself: the prefill level (its shape kept) to the requests' mean time to first token,
+        # decode to the median decode speed and, under a shortest-first queue, its aging to the primers' mean time to first
+        # token (a lane's cold first prompt: under that queue it measures how long long prefills are passed over).
+        spf = cal["prefill"].get("queue") == "reserve"
+        targets = [("ttft_mean_req_s", meas["ttft_mean_req_s"]),
+                   ("ttft_mean_primer_s", meas["ttft_mean_primer_s"]) if spf else None,
+                   ("decode_p50_tps", meas["decode_p50_tps"])]
+        use = [i for i, t in enumerate(targets) if t and t[1]]
+
+        def residual(x):
+            res = simulate(scaled(cal, *x), sessions, load, seed, window)
+            return [math.log(max(1e-9, res[targets[i][0]] or 1e-9) / targets[i][1]) for i in use], res
+
+        free = [i for i in (0, 1, 2) if i in use]   # log scales of: prefill costs, the queue's aging, decode
+
+        def move(x, j, v):
+            y = list(x)
+            y[j] += v
+            return y
+
+        def fit_from(x):
+            """The levels one at a time (safe from far away), then together (Gauss-Newton with a halving step)."""
+            best = None
+            for _ in range(5):
+                r, res = residual(x)
+                if best is None or max(map(abs, r)) < best[0]:
+                    best = (max(map(abs, r)), list(x), res)
+                for k, i in enumerate(use):
+                    x = move(x, i, -0.7 * r[k] if i == 0 else r[k])
+            r, res = residual(x)
+            if max(map(abs, r)) < best[0]:
+                best = (max(map(abs, r)), list(x), res)
+            for _ in range(FIT_ROUNDS):
+                if best[0] < FIT_TOLERANCE:
+                    break
+                x, r = list(best[1]), residual(best[1])[0]
+                jac = [[(a - b) / 0.1 for a, b in zip(residual(move(x, j, 0.1))[0], r)] for j in free]
+                n = len(free)
+                a = [[sum(jac[p][k] * jac[q][k] for k in range(len(r))) + (1e-4 if p == q else 0.0) for q in range(n)]
+                     for p in range(n)]
+                b = [-sum(jac[p][k] * r[k] for k in range(len(r))) for p in range(n)]
+                step = solve(a, b) or [0.0] * n
+                big = max(map(abs, step)) if step else 0.0
+                if big > 0.7:
+                    step = [v * 0.7 / big for v in step]
+                improved = False
+                for frac in (1.0, 0.5, 0.25):
+                    y = list(x)
+                    for j, v in zip(free, step):
+                        y = move(y, j, v * frac)
+                    ry, res = residual(y)
+                    if max(map(abs, ry)) < best[0]:
+                        best, improved = (max(map(abs, ry)), y, res), True
+                        break
+                if not improved:
+                    break
+            return best
+
+        best = fit_from([0.0, 0.0, 0.0])
+        for start in ([0.0, 2.0, 0.0], [0.0, -2.0, 0.0]) if 1 in use else ():
+            if best[0] < 0.05:                   # the run is chaotic in its costs: a fit that stuck starts again elsewhere
+                break
+            other = fit_from(start)
+            if other[0] < best[0]:
+                best = other
+        cal["fit_residual"] = round(best[0], 4)
+        x = best[1]
+        fitted = scaled(cal, *x)
+        cal["prefill"], cal["decode"] = fitted["prefill"], fitted["decode"]
+        ka, kd = math.exp(x[0]), math.exp(x[2])
+        cal["decode"]["level_fit"] = round(kd, 4)
+        cal["prefill"]["level_fit"] = round(ka, 4)
+        cal["fitted_to"] = [targets[i][0] for i in use]
+        if dc["from"] == "hw.decode_by_batch":
+            cal["decode"]["tokens_per_step"] = round(1.0 / kd, 2)
+        res = simulate(cal, sessions, load, seed, window)
+        cal["predicted"] = {k: v for k, v in res.items() if k != "records"}
+        cal["error"] = error_row(res, meas)
+        return cal
+
+    # Two readings of a shortest-first queue: the chunked prefill runs to its end before the next (continue), or each
+    # forward first reserves room for shorter waiting prefills, with aging (reserve). The run decides which: the one
+    # that predicts its completions (twice), TTFT p90 and decode p10 better.
+    variants = ["continue", "reserve"] if cal["prefill"]["policy"] == "spf" else ["continue"]
+    fits = []
+    for queue in variants:
+        trial = json.loads(json.dumps(cal))
+        trial["prefill"]["queue"] = queue
+        trial = fit(trial)
+        e = trial["error"]
+        miss = lambda k: abs(math.log(max(1e-3, 1 + e[k]))) if e.get(k) is not None else 0.0
+        fits.append((2 * miss("completed") + miss("ttft_p90_s") + miss("decode_p10_tps"), queue, trial))
+    fits.sort(key=lambda f: f[0])
+    cal = fits[0][2]
+    cal["queue_choice"] = [{"queue": q, "score": round(sc, 3), "error": t["error"]} for sc, q, t in fits]
+    SIM.mkdir(parents=True, exist_ok=True)
+    out = SIM / f"{name}.json"
+    out.write_text(json.dumps(cal, indent=1))
+    if not quiet:
+        print_calibration(cal, out)
+    return cal
+
+
+# ------------------------------------------------------------------ which engine build a calibration prices
+
+ACROSS_BUILDS = ("A price calibrated on one engine build says nothing about another: kernel and scheduler costs change "
+                 "with the build. Calibrate on a run of the build being priced (`simulate calibrate M<k>` on a filed run "
+                 "of it; if it has none yet, that run comes first) and price from that; a run of that build is what tests it.")
+
+
+def filed_memory():
+    """The design manager's record, or None where there is none (a calibration from --details outside an engagement)."""
+    try:
+        return json.loads(MEMORY.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def filed_build(details_path):
+    """The engine build of the filed run this details.json is (its filed trace, or the one beside its result.json), so a
+    calibration made with --details still knows the build it prices. None when it is no filed run."""
+    want = Path(details_path).resolve()
+    for m in (filed_memory() or {}).get("measurements") or []:
+        result = reroot(m.get("path"))
+        for p in (reroot(m.get("trace")), result.with_name("details.json") if result else None):
+            if p and p.resolve() == want:
+                return m.get("engine")
+    return None
+
+
+def builds_now():
+    """The engine build being priced, as the design manager last read it: the tree on disk, then the build the last server
+    started on (that tree plus any tuned kernel configs it loads), the pair explore checks a closure against. A server
+    still up serves the build it started with until it restarts. Empty when neither is filed."""
+    mem = filed_memory() or {}
+    snaps = mem.get("snapshots") or []
+    out = []
+    for e in ((mem.get("engine_now") or {}).get("digest"), snaps[-1].get("engine") if snaps else None):
+        if e and e not in out:
+            out.append(e)
+    return out
+
+
+def build_name(builds):
+    if len(builds) == 1:
+        return f"build {builds[0]}"
+    return f"build {builds[0]} on disk (the last server started on {builds[1]})"
+
+
+def across_builds(cal, builds, subject, verb):
+    """Return a refusal reason if `cal` was fitted on a different engine build than `builds` (or lacks a build identifier),
+    or "" if compatible or no target build is recorded. Fitted kernel and scheduler cost parameters are specific to the
+    engine build they were calibrated against."""
+    built, cid = cal["source"].get("engine"), cal["source"]["id"]
+    if not builds or built in builds:
+        return ""
+    if not built:
+        return (f"{cid} records no engine build (it was calibrated from a details.json that is no filed run), and "
+                f"{subject} {verb} {build_name(builds)}")
+    return f"{cid} was calibrated on engine build {built}, and {subject} {verb} {build_name(builds)}"
+
+
+def refuse_across_builds(cal):
+    why = across_builds(cal, builds_now(), "the engine now", "is")
+    if why:
+        die(f"{why}. {ACROSS_BUILDS}")
+
+
+# ------------------------------------------------------------------ printing
+
+def pct(x):
+    return "  n/a" if x is None else f"{x:+.1%}"
+
+
+def error_line(cal):
+    e, s = cal.get("error") or {}, cal["source"]
+    return (f"calibration error on {s['id']} (c={s['load']}, seed {s['seed']}): income {pct(e.get('income'))}, completed "
+            f"{pct(e.get('completed'))}, TTFT p90 {pct(e.get('ttft_p90_s'))}, decode p10 {pct(e.get('decode_p10_tps'))}, "
+            f"cache hit {pct(e.get('cache_hit'))}")
+
+
+def print_calibration(cal, path):
+    pf, dc, cc, s = cal["prefill"], cal["decode"], cal["cache"], cal["source"]
+    print(f"calibrated on {s['id']}: c={s['load']}, seed {s['seed']}, {s['window_s']:.0f} s window -> {path}")
+    print(f"  prefill  {pf['alpha'] * 1e6:.3f} GPU-us per uncached token, + {pf['beta'] * 1e12:.4f} GPU-ps per uncached "
+          f"token per token of context (attention, over the cached prefix too), + {pf.get('delta', 0) * 1e9:.2f} GPU-ns "
+          f"per cached token (loading it), + {pf['gamma'] * 1e3:.1f} ms per request; shape from {pf['from']} "
+          f"({pf['samples']}), levels x{pf['level_fit']}; chunk {pf['chunk'] or DEFAULT_CHUNK} ({pf['chunk_from']}), "
+          f"queue order {pf['policy']}" + (f", {pf.get('queue')}" if pf['policy'] == 'spf' else "")
+          + (f" with aging {pf['aging']:.0f} tokens/s" if pf.get("aging") else ""))
+    tps = f"; about {dc['tokens_per_step']} tokens per step per request (speculative acceptance)" \
+        if dc.get("tokens_per_step") else ""
+    print(f"  decode   {dc['d0'] * 1e3:.2f} ms + {dc['d1'] * 1e3:.3f} ms x batch per token of each request; shape from "
+          f"{dc['from']} (batches {dc['batches'][0]}-{dc['batches'][1]}), level x{dc['level_fit']}{tps}; decode keeps "
+          f"{dc.get('share', 0):.0%} of the GPU while a prefill waits")
+    capt = "unbounded (the run hit what its sessions allow)" if cc["capacity_tokens"] is None else \
+        f"{cc['capacity_tokens']:,} tokens effective"
+    print(f"  cache    {capt}; the sessions allow {cc['infinite_hit']:.1%}, the run got {s['measured']['cache_hit']:.1%}; "
+          f"running cap {cc['max_running'] or 'none'}, KV pool {cc['kv_tokens'] or 'not filed'}")
+    print(f"  prices   {cal['price_note']}")
+    stale = across_builds(cal, builds_now(), "the engine now", "is")
+    if stale:
+        print(f"  stale    {stale}: `run` and `ladder` refuse to price from it")
+    print_table([("measured", s["measured"]), ("simulated", cal["predicted"])])
+    print(f"  fitted to: {', '.join(cal.get('fitted_to') or [])} (so those match by construction; the rest are predictions)")
+    print(error_line(cal))
+    print(CAVEAT)
+
+
+COLUMNS = [("income", "income/GPU-h", "{:.2f}"), ("completed", "done", "{}"), ("failed", "failed", "{}"),
+           ("cache_hit", "hit", "{:.1%}"), ("ttft_p90_s", "TTFT p90", "{:.2f}s"), ("decode_p10_tps", "dec p10", "{:.1f}"),
+           ("prefill_share", "prefill/GPU", "{:.0%}"), ("mean_decode_batch", "batch", "{:.1f}")]
+
+
+def print_table(rows, extra=None):
+    head = ["", *[c[1] for c in COLUMNS]] + ([extra[0]] if extra else [])
+    lines = [head]
+    for label, r in rows:
+        cells = [label]
+        for k, _, f in COLUMNS:
+            v = r.get(k)
+            cells.append("-" if v is None else f.format(v))
+        if extra:
+            cells.append(extra[1](r))
+        lines.append(cells)
+    widths = [max(len(str(l[i])) for l in lines) for i in range(len(head))]
+    for l in lines:
+        print("  " + "  ".join(str(c).rjust(w) if i else str(c).ljust(w) for i, (c, w) in enumerate(zip(l, widths))))
+
+
+def print_split(res):
+    busy = res["gpu_prefill_s"] + res["gpu_decode_s"]
+    print(f"  GPU: prefill {res['gpu_prefill_s']:.0f} s, decode {res['gpu_decode_s']:.0f} s, idle {res['gpu_idle_s']:.0f} s"
+          + (f" (prefill {res['gpu_prefill_s'] / busy:.0%} of busy time)" if busy else ""))
+
+
+# ------------------------------------------------------------------ commands
+
+def load_calibration(ref):
+    path = Path(ref)
+    if not path.is_file():
+        path = SIM / f"{ref}.json"
+    if not path.is_file():
+        die(f"no calibration {ref}: run `simulate calibrate {ref}` first")
+    return json.loads(path.read_text())
+
+
+def slo_of(cal, args):
+    slo = cal.get("slo") or {}
+    ttft = args.ttft_p90 if getattr(args, "ttft_p90", None) is not None else (slo.get("ttft_s") or {}).get("max")
+    tps = args.decode_p10 if getattr(args, "decode_p10", None) is not None else \
+        (slo.get("stream_tokens_per_s") or {}).get("min")
+    return ttft, tps
+
+
+def corrected(cal, res):
+    """TTFT p90 and decode p10 divided by the calibration's own ratio on them: the tails are the weakest predictions,
+    and the bias the calibration showed on its own run is the best correction there is. The SLO is judged on these."""
+    e = cal.get("error") or {}
+    for key in ("ttft_p90_s", "decode_p10_tps"):
+        v, ratio = res.get(key), 1 + (e.get(key) or 0.0)
+        res[key + "_corrected"] = None if v is None or ratio <= 0 else round(v / ratio, 2)
+    return res
+
+
+def slo_holds(res, ttft, tps):
+    if ttft is None and tps is None:
+        return None
+    p90 = res.get("ttft_p90_s_corrected", res["ttft_p90_s"])
+    p10 = res.get("decode_p10_tps_corrected", res["decode_p10_tps"])
+    ok = True
+    if ttft is not None:
+        ok &= p90 is not None and p90 <= ttft
+    if tps is not None:
+        ok &= p10 is not None and p10 >= tps
+    return ok
+
+
+SAFE_SHARE = 0.5        # the safe band: corrected TTFT p90 at most this share of the SLO; above it, up to the SLO, at risk
+
+
+def slo_verdict(res, ttft, tps):
+    """Classify simulated SLO compliance as "missed", "at risk", or "safe" (or None when no SLO is set). Because tail
+    latency has higher simulation error than throughput and is subject to run-to-run variance, a load is marked "safe"
+    only when its bias-corrected TTFT p90 stays within SAFE_SHARE (half) of the SLO limit."""
+    holds = slo_holds(res, ttft, tps)
+    if not holds:
+        return None if holds is None else "missed"
+    p90 = res.get("ttft_p90_s_corrected", res["ttft_p90_s"])
+    return "at risk" if ttft is not None and p90 > SAFE_SHARE * ttft else "safe"
+
+
+def slo_cell(res, ttft, tps):
+    verdict = {None: "no SLO", "safe": "safe", "at risk": "at risk", "missed": "MISSED"}[slo_verdict(res, ttft, tps)]
+    p90, p10 = res.get("ttft_p90_s_corrected"), res.get("decode_p10_tps_corrected")
+    return verdict + ("" if p90 is None or p10 is None else f" ({p90:.1f}s / {p10:.0f})")
+
+
+def safe_band(results, ttft, tps):
+    """(the safe band, the loads at risk, the load to recommend) from (load, result) pairs. The band runs from the lowest
+    load up to the first that is not safe, since a safe load above one at risk is the model's noise, not headroom; the
+    load to recommend is the band's highest, None when the band is empty."""
+    band, risk, broken = [], [], False
+    for load, res in sorted(results, key=lambda x: x[0]):
+        verdict = slo_verdict(res, ttft, tps)
+        if verdict == "at risk":
+            risk.append(load)
+        broken |= verdict != "safe"
+        if not broken:
+            band.append(load)
+    return band, risk, (band[-1] if band else None)
+
+
+def knobs(args):
+    return dict(prefill_scale=args.prefill_scale, decode_scale=args.decode_scale, pool_tokens=args.pool_tokens,
+                hit_rate=args.hit_rate)
+
+
+def knob_text(args):
+    parts = [f"{k.replace('_', '-')} {v}" for k, v in knobs(args).items()
+             if v is not None and not (k.endswith("scale") and v == 1.0)]
+    return ", ".join(parts) or "the calibrated engine as it ran"
+
+
+def extrapolation(cal, res, load):
+    notes = []
+    lo, hi = cal["decode"].get("batches") or [None, None]
+    if hi and res.get("mean_decode_batch") and res["mean_decode_batch"] > 1.5 * hi:
+        notes.append(f"its mean decode batch {res['mean_decode_batch']} is past the batches fitted ({lo}-{hi})")
+    src = cal["source"]["load"]
+    if src and (load > 1.5 * src or load < src / 1.5):
+        notes.append(f"c={load} is far from the calibrated c={src}")
+    return ("extrapolation: " + "; ".join(notes)) if notes else ""
+
+
+def cmd_calibrate(args):
+    sessions, spath = load_sessions()
+    if args.details:
+        details = read_json(args.details)
+        metrics = read_json(args.metrics) if args.metrics else {}
+        metrics = metrics.get("metrics", metrics)
+        name = args.name or Path(args.details).parent.name or "run"
+        calibrate(name, details, metrics, sessions, spath, reference=args.reference, prices_arg=args.prices,
+                  trace_path=str(args.details), engine=filed_build(args.details))
+        return
+    if not args.id:
+        die("name a run (M12), or pass --details and --metrics")
+    mem = memory()
+    m, details, metrics, command, trace = measurement(args.id, mem)
+    if m.get("profiled"):
+        print(f"note: {args.id} ran under the profiler; its costs are inflated", file=sys.stderr)
+    calibrate(args.id, details, metrics, sessions, spath, m=m, command=command, reference=args.reference,
+              prices_arg=args.prices, trace_path=trace)
+
+
+def cmd_run(args):
+    cal = load_calibration(args.source)
+    refuse_across_builds(cal)
+    if args.against:                     # before any price is printed: a run of another build is no check of this one
+        m, details, metrics, _, _ = measurement(args.against)
+        why = across_builds(cal, [m["engine"]] if m.get("engine") else [], args.against, "ran")
+        if why:
+            die(f"{why}. {ACROSS_BUILDS}")
+    sessions, _ = load_sessions()
+    load = args.load or cal["source"]["load"]
+    res = corrected(cal, simulate(cal, sessions, load, args.seed, args.window, **knobs(args)))
+    ttft, tps = slo_of(cal, args)
+    verdict = slo_verdict(res, ttft, tps)
+    print(f"predicted at c={load}, seed {args.seed if args.seed is not None else cal['source']['seed']}, "
+          f"{res['window_s']:.0f} s window, {knob_text(args)}:")
+    rows = [("predicted", res)]
+    if any(v is not None and not (k.endswith("scale") and v == 1.0) for k, v in knobs(args).items()):
+        base = simulate(cal, sessions, load, args.seed, args.window)
+        rows.insert(0, ("as calibrated", base))
+    if args.against:
+        window = float((metrics or {}).get("window_seconds") or m.get("window_s") or cal["source"]["window_s"])
+        meas = measured_stats(details.get("records") or [], window, float(cal["run"].get("abort_grace_s", 300)))
+        meas["income"] = m.get("income")
+        rows.append((f"measured {args.against}", meas))
+        if m.get("load") != load or (args.seed is not None and m.get("seed") != args.seed):
+            print(f"  note: {args.against} ran at c={m.get('load')}, seed {m.get('seed')}")
+    print_table(rows)
+    print_split(res)
+    if rows[0][0] == "as calibrated":
+        b = rows[0][1]
+        print(f"  the change is worth {res['income'] / b['income'] - 1:+.1%} income at this load" if b["income"] else "")
+    if args.against:
+        e = error_row(res, rows[-1][1])
+        print(f"  against {args.against}: income {pct(e['income'])}, completed {pct(e['completed'])}, TTFT p90 "
+              f"{pct(e['ttft_p90_s'])}, decode p10 {pct(e['decode_p10_tps'])}")
+    if verdict is not None:
+        print(f"  SLO (TTFT p90 <= {ttft}, decode p10 >= {tps}), judged on the tails corrected by the calibration's own "
+              f"error: {slo_cell(res, ttft, tps)}")
+    if verdict == "at risk":
+        print(f"  at risk: the corrected TTFT p90 {res['ttft_p90_s_corrected']} s meets the SLO on the model but is above "
+              f"half of it ({SAFE_SHARE * ttft:g} s); the replay's tail and run-to-run spread make that unsafe to ship. "
+              "`simulate ladder` finds the safe band.")
+    note = extrapolation(cal, res, load)
+    if note:
+        print("  " + note)
+    print(error_line(cal))
+    print(CAVEAT)
+
+
+MOVES = {"prefill": ("prefill_scale", 0.05, 3.0), "decode": ("decode_scale", 0.05, 3.0), "pool": ("pool_tokens", 1.0, 1e12), "hit": ("hit_rate", 0.0, 1.0),
+         "share": ("share_override", 0.0, 0.95), "chunk": ("chunk_override", 64, 1 << 20), "aging": ("aging_override", 0.0, 1e3),
+         "cap": ("cap_override", 1, 1 << 16)}
+ORDERS = ("fcfs", "spf", "lpm")
+SCHEDULING = ("share_override", "chunk_override", "policy_override", "aging_override", "cap_override")
+
+
+def parse_moves(text):
+    """`decode=0.9,prefill=0.8`: what a micro-benchmark measured a design to change, as this simulator's knobs. A scale
+    is the cost after over the cost before (0.9: ten percent cheaper); pool is the prefix cache's capacity in tokens;
+    hit is the cache hit rate the design reaches."""
+    out = {}
+    for part in [x for x in str(text).replace(";", ",").replace(" ", ",").split(",") if x]:
+        key, _, value = part.partition("=")
+        if key == "order":
+            v = "spf" if "shortest" in value.lower() else value.lower()
+            if v not in ORDERS:
+                die(f"`{part}`: the queue orders the simulator runs are {', '.join(ORDERS)}")
+            out["policy_override"] = v
+            continue
+        if key not in MOVES:
+            die(f"`{key}` is not something the simulator can move: use {', '.join(MOVES)}, order (decode=0.9 means the decode time per "
+                "token times 0.9; share=0.5 that decode keeps half the GPU while prefills wait)")
+        name, low, high = MOVES[key]
+        try:
+            x = float(value)
+        except ValueError:
+            die(f"`{part}`: the value is not a number")
+        if not low <= x <= high:
+            die(f"`{part}`: outside {low:g}..{high:g}")
+        out[name] = int(x) if name in ("chunk_override", "cap_override") else x
+    if not out:
+        die("no move given: e.g. --moves decode=0.9")
+    return out
+
+
+def load_band(source_load):
+    """The loads a scheduling design's load step is priced over when none are given: around the calibrated run's."""
+    n = int(source_load or 8)
+    return sorted({max(1, round(n * f)) for f in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)})
+
+
+def load_step(cal, sessions, moves, loads, slo):
+    """A scheduling design's price: the highest load in the safe band with the change, against the highest without it,
+    each at its income there. None when the SLO is not known."""
+    ttft, tps = slo
+    if ttft is None and tps is None:
+        return None
+    before = [(l, corrected(cal, simulate(cal, sessions, l))) for l in loads]
+    after = [(l, corrected(cal, simulate(cal, sessions, l, **moves))) for l in loads]
+    _, _, pb = safe_band(before, ttft, tps)
+    _, _, pa = safe_band(after, ttft, tps)
+    ib = next((r["income"] for l, r in before if l == pb), None)
+    ia = next((r["income"] for l, r in after if l == pa), None)
+    return {"loads": loads, "safe_load_before": pb, "safe_load_after": pa, "income_before": rnd(ib, 4) if ib is not None else None,
+            "income_after": rnd(ia, 4) if ia is not None else None,
+            "gain": rnd(ia / ib - 1, 4) if ia is not None and ib else None,
+            "at_each_load": [{"load": l, "before": rnd(b["income"], 4), "after": rnd(a["income"], 4), "before_slo": slo_verdict(b, ttft, tps),
+                              "after_slo": slo_verdict(a, ttft, tps)} for (l, b), (_, a) in zip(before, after)]}
+
+
+def price(cal, sessions, moves, load=None, loads=None):
+    """The income a measured change is worth on the calibrated run's traffic, at its load: the calibrated engine and
+    the engine with the change, both simulated, so that the model's own bias cancels in the ratio. A scheduling design
+    (or any change with `loads`) is also priced at the load step (`load_step`), and that is its gain."""
+    load = load or cal["source"]["load"]
+    base = simulate(cal, sessions, load)
+    res = corrected(cal, simulate(cal, sessions, load, **moves))
+    error = (cal.get("error") or {}).get("income")
+    out = {"from": cal["source"]["id"], "load": load, "seed": cal["source"]["seed"], "moves": moves, "base_income": rnd(base["income"], 4),
+           "income": rnd(res["income"], 4), "gain": rnd(res["income"] / base["income"] - 1, 4) if base["income"] else None,
+           "calibration_error": None if error is None else rnd(error, 4),
+           "ttft_p90_s": res.get("ttft_p90_s_corrected", res.get("ttft_p90_s")), "decode_p10_tps": res.get("decode_p10_tps_corrected", res.get("decode_p10_tps"))}
+    if loads or any(k in moves for k in SCHEDULING):
+        step = load_step(cal, sessions, moves, loads or load_band(cal["source"]["load"]), slo_of(cal, argparse.Namespace()))
+        if step is not None:
+            out["at_the_same_load"] = out["gain"]
+            out["load_step"] = step
+            if step["gain"] is not None:
+                out["gain"] = step["gain"]
+    return out
+
+
+def cmd_price(args):
+    """A candidate is another build by definition: it is priced against the calibration of the engine it changes."""
+    cal = load_calibration(args.source)
+    sessions, _ = load_sessions()
+    loads = None
+    if getattr(args, "loads", None):
+        try:
+            loads = sorted({int(x) for x in args.loads.split(",") if x.strip()})
+        except ValueError:
+            die("--loads takes integers: 8,12,16")
+    out = price(cal, sessions, parse_moves(args.moves), args.load, loads)
+    if args.json:
+        return print(json.dumps(out))
+    moved = ", ".join(f"{k.replace('_override', '').replace('_', '-')} {v:g}" if isinstance(v, (int, float)) else f"{k.replace('_override', '')} {v}"
+                      for k, v in out["moves"].items())
+    step = out.get("load_step")
+    same = out.get("at_the_same_load", out["gain"])
+    print(f"priced on {out['from']} (c={out['load']}, seed {out['seed']}), {moved}: ${out['income']}/GPU-h against ${out['base_income']} as calibrated: "
+          f"{pct(same)} income at the same load.")
+    if step:
+        print(f"  the load step: the safe band reaches c={step['safe_load_after']} with the change, c={step['safe_load_before']} without "
+              f"(over c={','.join(str(l) for l in step['loads'])}): ${step['income_after']} against ${step['income_before']}/GPU-h, "
+              f"{pct(step['gain'])} income. This is the design's price: a change in who waits pays as the load the SLO then holds.")
+        for row in step["at_each_load"]:
+            print(f"    c={row['load']}: ${row['before']} ({row['before_slo']}) -> ${row['after']} ({row['after_slo']})")
+    print(error_line(cal))
+    print(CAVEAT)
+
+
+PARTS = ("prefill", "decode", "cache")
+
+
+def part_numbers(cal, load):
+    """What each part costs in a calibration, in units a reader can check against a profile."""
+    pf, dc, cc = cal["prefill"], cal["decode"], cal["cache"]
+    return {"prefill_ms_per_1k_uncached": rnd(1000.0 * 1000.0 * (pf["alpha"] + pf.get("beta", 0.0) * 32768), 2),
+            "decode_ms_per_step": rnd(1000.0 * (dc["d0"] + dc["d1"] * load), 3), "decode_tokens_per_step": dc.get("tokens_per_step"),
+            "cache_capacity_tokens": cc.get("capacity_tokens"), "cache_hit": (cal.get("predicted") or {}).get("cache_hit")}
+
+
+def attribute(a, b, sessions):
+    """Where the income change from run A to run B came from. Both are replayed on B's traffic (its load, seed and
+    window): the model fitted to A; then A with one part taken from the model fitted to B, for each part; then B. What
+    one part moves alone is its share of the change, and what is left over is their interaction (and what the model
+    does not hold). It measures: both models are fitted to runs that happened. It does not say why a part moved."""
+    src = b["source"]
+    load, seed, window = src["load"], src["seed"], src["window_s"]
+    base = simulate(a, sessions, load, seed, window)["income"]
+    full = simulate(b, sessions, load, seed, window)["income"]
+    parts = {}
+    for name in PARTS:
+        parts[name] = rnd(simulate({**a, name: b[name]}, sessions, load, seed, window)["income"] / base - 1, 4) if base else None
+    same = str(a["source"]["load"]) == str(load) and a["source"]["seed"] == seed
+    ia, ib = (a["source"].get("measured") or {}).get("income"), (src.get("measured") or {}).get("income")
+    modelled = rnd(full / base - 1, 4) if base else None
+    return {"base": a["source"]["id"], "new": src["id"], "load": load, "seed": seed, "same_load_and_seed": same,
+            "measured_change": rnd(ib / ia - 1, 4) if same and ia and ib else None, "modelled_change": modelled, "parts": parts,
+            "interaction": rnd(modelled - sum(v for v in parts.values() if v is not None), 4) if modelled is not None else None,
+            "before": part_numbers(a, load), "after": part_numbers(b, load),
+            "calibration_error": {"base": (a.get("error") or {}).get("income"), "new": (b.get("error") or {}).get("income")}}
+
+
+def diff_text(d):
+    b, n = d["before"], d["after"]
+    moved = {"prefill": f"prefill {b['prefill_ms_per_1k_uncached']} -> {n['prefill_ms_per_1k_uncached']} ms per 1k uncached tokens",
+             "decode": f"decode {b['decode_ms_per_step']} -> {n['decode_ms_per_step']} ms a step at c={d['load']}"
+                       + (f" ({b['decode_tokens_per_step']} -> {n['decode_tokens_per_step']} tokens a step)" if b.get("decode_tokens_per_step") != n.get("decode_tokens_per_step") else ""),
+             "cache": f"cache capacity {int(b['cache_capacity_tokens'] or 0):,} -> {int(n['cache_capacity_tokens'] or 0):,} tokens"
+                      + (f", hit {b['cache_hit']} -> {n['cache_hit']}" if b.get("cache_hit") is not None and n.get("cache_hit") is not None else "")}
+    out = [f"from {d['base']} to {d['new']}, replayed on {d['new']}'s traffic (c={d['load']}, seed {d['seed']}): the model puts the change at "
+           f"{pct(d['modelled_change'])}" + (f" (measured {pct(d['measured_change'])})" if d["measured_change"] is not None else " (the runs differ in load or seed: no measured change to set beside it)") + "."]
+    for name in sorted(PARTS, key=lambda k: -(abs(d["parts"][k] or 0))):
+        out.append(f"  {name:8s} alone: {pct(d['parts'][name])} income   ({moved[name]})")
+    out.append(f"  together they leave {pct(d['interaction'])} to their interaction and to what the model does not hold.")
+    return "\n".join(out)
+
+
+def cmd_diff(args):
+    sessions, _ = load_sessions()
+    cals = []
+    for ref in (args.base, args.new):
+        path = Path(ref) if Path(ref).is_file() else SIM / f"{ref}.json"
+        if not path.is_file():
+            mem = memory()
+            m, details, metrics, command, trace = measurement(ref, mem)
+            calibrate(ref, details, metrics, sessions, sessions_path(), m=m, command=command, trace_path=trace, quiet=True)
+        cals.append(load_calibration(ref))
+    out = attribute(cals[0], cals[1], sessions)
+    if args.json:
+        return print(json.dumps(out))
+    print(diff_text(out))
+    print(CAVEAT)
+
+
+def cmd_ladder(args):
+    cal = load_calibration(args.source)
+    refuse_across_builds(cal)
+    sessions, _ = load_sessions()
+    try:
+        loads = [int(x) for x in args.loads.split(",") if x.strip()]
+    except ValueError:
+        die("--loads takes integers: 8,10,12")
+    ttft, tps = slo_of(cal, args)
+    rows, results = [], []
+    for load in loads:
+        res = corrected(cal, simulate(cal, sessions, load, args.seed, args.window, **knobs(args)))
+        results.append((load, res))
+        rows.append((f"c={load}", res))
+    half = "" if ttft is None else f" (TTFT p90 <= {SAFE_SHARE * ttft:g} s, half the SLO)"
+    print(f"ladder, seed {args.seed if args.seed is not None else cal['source']['seed']}, {knob_text(args)}; "
+          f"SLO TTFT p90 <= {ttft}, decode p10 >= {tps}"
+          + (" (from the calibrated run's SLO)" if (cal.get("slo") and args.ttft_p90 is None) else "")
+          + (f"; safe band{half}" if ttft is not None else ""))
+    print_table(rows, extra=("SLO (corrected p90 / p10)", lambda r: slo_cell(r, ttft, tps)))
+    first_miss = next((l for l, r in results if slo_holds(r, ttft, tps) is False), None)
+    if ttft is not None or tps is not None:
+        if first_miss is not None:
+            print(f"  the SLO stops holding at c={first_miss}")
+        band, risk, pick = safe_band(results, ttft, tps)
+        print(f"  safe band{half or ' (the SLO held)'}: " + (", ".join(f"c={l}" for l in band) or "none of these loads"))
+        if risk:
+            print("  at risk (they meet the SLO on the model with TTFT p90 above half of it; the replay's tail and "
+                  "run-to-run spread make them unsafe to ship): " + ", ".join(f"c={l}" for l in risk))
+        if pick is not None:
+            r = next(r for l, r in results if l == pick)
+            print(f"  recommended load: c={pick}, the highest in the safe band ({r['income']:.2f}/GPU-h)")
+        else:
+            print(f"  no load to recommend: none of these is in the safe band; ladder loads below c={min(loads)}")
+    l, r = max(results, key=lambda x: x[1]["income"])
+    unsafe = (ttft is not None or tps is not None) and l != pick
+    print(f"  best income: c={l} ({r['income']:.2f}/GPU-h)" + (" -- outside the safe band: a price, not a load to ship" if unsafe else ""))
+    notes = [extrapolation(cal, r, l) for l, r in results]
+    for n, (l, _) in zip(notes, results):
+        if n:
+            print(f"  c={l}: {n}")
+    print(error_line(cal))
+    print("Choose the load to measure from this; the run at that load is what decides it. " + CAVEAT)
+
+
+def cmd_show(args):
+    cal = load_calibration(args.source)
+    print_calibration(cal, SIM / f"{cal['name']}.json")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="simulate", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=CAVEAT)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("calibrate", help="fit the cost model to a filed run")
+    c.add_argument("id", nargs="?", help="a filed run, M<k>")
+    c.add_argument("--details", help="a details.json (the per-request trace) instead of a filed run")
+    c.add_argument("--metrics", help="its result.json")
+    c.add_argument("--name", help="the calibration's name with --details")
+    c.add_argument("--reference", help="the traffic's reference.json (prices); default beside the sessions")
+    c.add_argument("--prices", help="in,cached,out USD per million tokens, instead of reference.json")
+
+    def common(p, load=True):
+        p.add_argument("--from", dest="source", required=True, help="a calibration: M<k> or its JSON path")
+        if load:
+            p.add_argument("--load", type=int, help="lanes (default: the calibrated run's)")
+        p.add_argument("--prefill-scale", type=float, default=1.0, help="multiply every prefill cost (0.8: 20%% cheaper)")
+        p.add_argument("--decode-scale", type=float, default=1.0, help="multiply the decode time per token")
+        p.add_argument("--pool-tokens", type=float, help="prefix cache capacity in tokens (default: the fitted one)")
+        p.add_argument("--hit-rate", type=float, help="a cache that reaches this hit rate (at most what the sessions allow)")
+        p.add_argument("--window", type=float, help="seconds of traffic (default: the calibrated run's)")
+        p.add_argument("--seed", type=int, help="the traffic seed (default: the calibrated run's)")
+        p.add_argument("--ttft-p90", type=float, help="SLO: TTFT p90 at most this (default: the run's SLO)")
+        p.add_argument("--decode-p10", type=float, help="SLO: decode p10 at least this (default: the run's SLO)")
+    r = sub.add_parser("run", help="predict one load")
+    common(r)
+    r.add_argument("--against", help="a measured run M<k> to print beside the prediction")
+    l = sub.add_parser("ladder", help="predict a load sweep: where the SLO stops holding, the safe band (TTFT p90 at most "
+                                      "half the SLO) and the load to measure")
+    common(l, load=False)
+    l.add_argument("--loads", required=True, help="comma-separated lanes, e.g. 8,10,12,14")
+    pr = sub.add_parser("price", help="price what a micro-benchmark measured: the income the change is worth on a filed run's traffic")
+    pr.add_argument("--from", dest="source", required=True, help="a calibration: M<k> or its JSON path")
+    pr.add_argument("--moves", required=True, help="decode=0.9,prefill=0.8,pool=3.2e6,hit=0.92 (a scale is the cost after over the cost before); "
+                                                   "share=0.5,chunk=4096,order=spf,aging=0.002,cap=24 for a scheduling design")
+    pr.add_argument("--load", type=int, help="lanes (default: the calibrated run's)")
+    pr.add_argument("--loads", help="the loads the load step is priced over (default for a scheduling move: a band around the run's)")
+    pr.add_argument("--json", action="store_true")
+    df = sub.add_parser("diff", help="where the income change from one run to another came from, part by part")
+    df.add_argument("base", help="the run before: M<k> or a calibration's JSON path")
+    df.add_argument("new", help="the run after")
+    df.add_argument("--json", action="store_true")
+    s = sub.add_parser("show", help="print a saved calibration")
+    s.add_argument("source")
+    args = ap.parse_args(argv)
+    {"calibrate": cmd_calibrate, "run": cmd_run, "ladder": cmd_ladder, "show": cmd_show, "price": cmd_price, "diff": cmd_diff}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

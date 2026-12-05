@@ -1,0 +1,31 @@
+# One H200 NVL on the maintainers' host, run through the local backend, with the SGLang build the Nemotron 3.5 Super
+# model card names. Same machine as local-h200-nvl; a hardware component pins its engine, so a different engine is a new
+# component, not an edit to the old one.
+environment = "local"
+gpu_type = "H200 NVL"                     # word-matched against nvidia-smi's "NVIDIA H200 NVL"
+gpu_desc = "1 × NVIDIA H200 NVL (141 GB)"
+gpus = 1
+cpus = 16
+memory_mb = 131072
+base_image = "lmsysorg/sglang:nemotron3-5-super"
+engine = "SGLang nemotron3-5-super"
+engine_source = "/sgl-workspace/sglang"
+reference_args = ""
+
+# Run once in the task image, after /ref/sglang is linked. Two things this published image needs.
+#
+# It ships no .git, while the brief promises a real checkout and `git diff HEAD`, so the tree as shipped is committed.
+#
+# It also crashes under traffic. NemotronHMoE._forward_core's Blackwell fast path tests self.tp_size, which that class
+# never sets, so any prefill batch of exactly 1024 tokens raises AttributeError and takes the server down (measured:
+# concurrency 2, 4.7 minutes into seed 1). The guard goes on to require is_sm120(), false on this Hopper GPU, so reading
+# the value this file reads at line 725 only stops the crash and changes no path taken here. It is a commit of its own,
+# so an engineer sees it in `git log`.
+engine_setup = [
+    """cd /sgl-workspace/sglang && git init -q && git add -A && \
+git -c user.name=serving-env -c user.email=serving-env@localhost commit -qm 'lmsysorg/sglang:nemotron3-5-super as shipped'""",
+    """cd /sgl-workspace/sglang && \
+sed -i 's/and self.tp_size == self.ep_size == 1/and get_parallel().tp_size == self.ep_size == 1/' python/sglang/srt/models/nemotron_h.py && \
+grep -q 'and get_parallel().tp_size == self.ep_size == 1' python/sglang/srt/models/nemotron_h.py && \
+git -c user.name=serving-env -c user.email=serving-env@localhost commit -qam 'NemotronHMoE: read tp_size from get_parallel(); self.tp_size was never set'""",
+]

@@ -1,0 +1,20 @@
+{
+  "description": "Function calling through the model's own chat template and /v1/completions: BFCL v3 (simple, multiple, parallel, parallel_multiple; Apache-2.0), calls parsed from the text and checked with BFCL's AST rules. Gated on accuracy and the share of answers that contain parseable calls. The gates are derived at runtime from the reference system (calibrate.py over `gate_rules.reference_runs` runs with REFERENCE_RUN=1); nothing here is specific to a model.",
+  "workload": {
+    "categories": [
+      "simple",
+      "multiple",
+      "parallel",
+      "parallel_multiple"
+    ],
+    "max_tokens": 768,
+    "concurrency": 64,
+    "request_timeout_s": 1800
+  },
+  "gates": {},
+  "gate_rules": {
+    "reference_runs": 3,
+    "sigmas": 5,
+    "sigma_floor": 0.004
+  }
+}

@@ -1,0 +1,6 @@
+[submodule "third_party/harbor"]
+	path = third_party/harbor
+	url = https://github.com/harbor-framework/harbor.git
+[submodule "third_party/hermit"]
+	path = third_party/hermit
+	url = https://github.com/Infini-AI-Lab/hermit.git

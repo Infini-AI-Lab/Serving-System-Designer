@@ -1,0 +1,49 @@
+{
+  "name": "claude-code",
+  "label": "Claude Code",
+  "process": "claude",
+  "config": {
+    "version": "2.1.322",
+    "job_wait_max_s": 600,
+    "context_window": 1048576,
+    "max_output_tokens": 65536
+  },
+  "home": {"var": "CLAUDE_CONFIG_DIR", "path": "$AGENT_LOGS/claude"},
+  "roots": [
+    {"path": "$HOME/.claude", "shown": "~/.claude"},
+    {"path": "{home}"}
+  ],
+  "always_on": {"file": "CLAUDE.md", "name": "`CLAUDE.md`"},
+  "subagents": {"dir": "agents"},
+  "hooks": {"via": "--settings"},
+  "key_env": "ANTHROPIC_API_KEY",
+  "preflight": {"path": "/v1/messages", "shape": "messages"},
+  "process_safety": [],
+  "preface": null,
+  "skill_names": null,
+  "capabilities": {
+    "subagent_events": true,
+    "reattaches_skills": true,
+    "hook_notes_native": true,
+    "compacts_silently": false,
+    "backgrounds_commands": false
+  },
+  "vocab": {
+    "skills_dir": "{root}/skills/",
+    "records_dir": "{root}/records/",
+    "skill_tool": "the Skill tool",
+    "skills_intro": "Invoke one by name with the Skill tool — the cheap path. A skill offered as a bare name with no\ndescription is not broken, just a file: `Read` it. The Skill tool injects SKILL.md and nothing\nelse, so the companion pages below ({companions}) are Read-only.",
+    "subagent_call": "Agent(subagent_type=\"{name}\", run_in_background=true, description=\"{description}\", prompt=\"{prompt}\")",
+    "subagent_ask": "Agent(subagent_type=\"{name}\", prompt=\"{prompt}\")",
+    "job_wait": "read the job's output when its notice comes"
+  },
+  "notes": {
+    "config.version": "npm @anthropic-ai/claude-code; single source of truth for the CLI version across harnesses; upgrade-check.sh validates a candidate version before pinning, and harness.toml or runner --set version=... overrides it",
+    "config.openrouter_routing": "optional provider routing dictionary; on an OpenRouter endpoint driver_configure sends it as `provider` in every request via CLAUDE_CODE_EXTRA_BODY",
+    "config.max_output_tokens": "per-request output token limit (including thinking) for non-Anthropic models, which Claude Code otherwise caps at 32,000; native claude-* models retain their built-in maximum (agents/_lib/harness.sh write_output_limit)",
+    "config.context_window": "full model context window; native claude-* models retain their built-in window (agents/_lib/harness.sh write_context_window)",
+    "roots": "CLAUDE_CONFIG_DIR relocates all user-level paths, so $HOME/.claude is not read while it is set; both roots are populated so the installation remains valid if CLAUDE_CONFIG_DIR is unset",
+    "vocab.skills_intro": "some CLI versions omit skill descriptions in the Skill tool listing, so the always-on layer lists explicit file paths for direct Read fallback",
+    "capabilities.reattaches_skills": "after compacting, re-attaches the latest invocation of each skill (first 5,000 tokens, newest first within 25,000; code.claude.com/docs/en/skills)"
+  }
+}

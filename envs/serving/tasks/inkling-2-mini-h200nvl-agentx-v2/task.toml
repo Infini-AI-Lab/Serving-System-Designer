@@ -1,0 +1,15 @@
+model = "inkling-2-mini"
+hardware = "local-h200-nvl-inkling"
+traffic = "agentx-cc-256k-v2"
+tests = ["math500", "stress-longctx", "usage-audit", "longctx-256k", "toolcall"]
+hours = 12
+slo_gate = false
+[traffic_params]
+duration_s = 900
+[eval]
+ready_timeout_s = 2400
+traffic_timeout_s = 2400
+
+[slo]
+ttft_s = { percentile = 90, max = 3.0 }
+stream_tokens_per_s = { percentile = 10, min = 17.5 }

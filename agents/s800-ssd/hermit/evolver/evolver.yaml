@@ -1,0 +1,8 @@
+description: "StreamingRRSI: at a completed experiment of one serving engagement, an analyst reads the evidence ledger and the revisions deployed so far, a proposer makes one bounded change to S800's adapter with its hypothesis, and a critic reviews it before it is deployed. RRSI's proposal regularization without candidate rollouts, noise calibration, ranking or a frontier."
+class: streaming_rrsi.py:StreamingRRSIEvolver
+needs: []
+params:
+  backend: claude
+  web_search: false
+  max_added_words: 150
+  cap_min: 30

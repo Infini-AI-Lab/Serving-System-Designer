@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Traffic runs back to back, unattended: each variant gets a freshly started `serve.sh`, a planned full run, and its
+result filed; the GPU never sits between runs waiting for you. Start it and go back to the engine.
+
+    sweep --design P2 --why "config sprint: memory split, then the load ladder" \\
+          "c=4" "c=4 --max-mamba-cache-size 72" "c=6 SGLANG_FOO=1 --chunked-prefill-size 8192" "c=8"
+    sweep --status        where the running sweep is, and every result so far
+    sweep --stop          end it after the run in flight (--now: stop that run too)
+
+A variant is one quoted string: `c=<load>` first, then environment (`NAME=value`) and launch flags for this variant
+only. Flags reach the server through `${SERVE_EXTRA_ARGS:-}`, which must end serve.sh's launch line (acceptance leaves
+it unset), so every variant is measured on exactly the shipped base. Options: --seed N (default: the traffic's own),
+--duration S (default: the full window; a shorter one is a probe, not a record), --no-yield (do not let a waiting
+builder's benchmark take the gap between two variants; by default one may, for its own minutes), --race (below).
+
+--race: a variant is raced against the best earlier run on its seed and window, at whatever load that run had: what a
+run is worth is its income against the best so far. The server's own log gives a run's income as it goes (its prefill
+and decode batches, priced: within a few percent of what the run earns in the end), and the earlier run's log is kept
+beside its result. From 40% of the window on, a variant that is behind that run by a margin (10% at 40% of the window,
+8% at half, 5% from 60%) is stopped early, returning the GPU sooner without recording a final result or closing the
+design (its standing at termination is logged instead). Use `--race` for engine candidates, including at new loads;
+omit it for runs that must complete in full (such as final validation runs or noise-floor repeats).
+
+It returns at once and works in its own session: no CLI time limit applies, and each result reaches you as it is filed.
+`wait-for file <the .done path it prints> --max <seconds>` blocks until it ends (the start message has the command
+with a limit long enough; wait-for's own default is half an hour), if you have nothing else to do -- you usually do.
+The last variant's server is left running. It changes nothing in /workspace but its runs: promoting a winner into
+serve.sh and system.json is yours. While it runs, edit the engine in a worktree, not in the live tree: a variant
+started on a changed engine would measure two things, so the sweep stops when the live engine changes under it.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WORKDIR = Path(os.environ.get("TASK_WORKDIR") or "/workspace")
+ENGINE = Path(os.environ.get("TASK_ENGINE") or "/ref/sglang")
+SCRATCH = Path(os.environ.get("SE_SCRATCH") or "/tmp")
+PORT = int(os.environ.get("SE_PORT", "8000"))
+RUNS = WORKDIR / "runs"
+STATE = RUNS / "sweep.json"                 # the running (or last) sweep: its variants and what each returned
+STOP = RUNS / "sweep.stop"                  # `sweep --stop` leaves it; the worker reads it before each variant
+PIDFILE, LOG = SCRATCH / "server.pid", SCRATCH / "server.log"
+HERE = Path(__file__).resolve().parent
+READY_MAX_S = float(os.environ.get("SWEEP_READY_MAX_S", 2400))      # acceptance allows 40 minutes
+STOP_WAIT_S = float(os.environ.get("SWEEP_STOP_WAIT_S", 90))
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def say(text):
+    print(f"[sweep {time.strftime('%H:%M:%S', time.gmtime())}] {text}", flush=True)
+
+
+def parse_variant(text, k):
+    """`c=8 NAME=v --flag x` -> {load, env, extra, name, text}. The load is required: a variant is a system at a load."""
+    load, env, extra = None, {}, []
+    for word in shlex.split(text):
+        m = re.fullmatch(r"c=(\d+(?:\.\d+)?)", word)
+        if m and load is None and not extra:
+            load = m.group(1)
+        elif ENV_NAME.match(word) and not extra:
+            name, value = word.split("=", 1)
+            env[name] = value
+        else:
+            extra.append(word)
+    if load is None:
+        sys.exit(f"sweep: variant {text!r} names no load: start it with c=<concurrency>")
+    tag = hashlib.sha1(text.encode()).hexdigest()[:6]
+    return {"text": " ".join(text.split()), "load": load, "env": env, "extra": extra, "name": f"sw{k}_c{load}_{tag}"}
+
+
+def traffic_env():
+    """What the brief's own traffic command sets (its section 6), read from the brief; the caller's environment wins."""
+    brief = ""
+    try:
+        brief = Path(os.environ.get("TASK_INSTRUCTION") or "/engagement/instruction.md").read_text(errors="replace")
+    except OSError:
+        pass
+    line = next((x for x in brief.splitlines() if "RESULT_DIR=" in x and "SERVE_URL=" in x), "")
+    nxt = brief[brief.find(line):brief.find(line) + 1200] if line else ""
+    out = {"SERVE_URL": f"http://127.0.0.1:{PORT}"}
+    for key in ("MODEL_PATH", "GPU_COUNT"):
+        m = re.search(rf"\b{key}=(\S+)", nxt)
+        if m:
+            out[key] = m.group(1)
+    m = re.search(r"\bSLO='([^']+)'", nxt)
+    if m:
+        out["SLO"] = m.group(1)
+    m = re.search(r"bash (/traffic/\S+/run\.sh)", nxt)
+    script = m.group(1) if m else None
+    if not script or not Path(script).is_file():
+        found = sorted(Path(os.environ.get("SWEEP_TRAFFIC_ROOT") or "/traffic").glob("*/run.sh"))
+        script = str(found[0]) if found else None
+    for key in ("SERVE_URL", "MODEL_PATH", "GPU_COUNT", "SLO"):
+        if os.environ.get(key):
+            out[key] = os.environ[key]
+    if "MODEL_PATH" not in out:
+        try:
+            m = re.search(r"--model-path[= ](\S+)", (WORKDIR / "serve.sh").read_text(errors="replace"))
+            if m:
+                out["MODEL_PATH"] = m.group(1)
+        except OSError:
+            pass
+    return script, out
+
+
+def engine_state():
+    """A digest of the live engine's changes against its HEAD (tracked diff and untracked files); "" with no checkout."""
+    if not (ENGINE / ".git").exists():
+        return ""
+    h = hashlib.sha1()
+    for args in (["diff", "HEAD"], ["ls-files", "--others", "--exclude-standard"]):
+        r = subprocess.run(["git", "-C", str(ENGINE), *args], capture_output=True)
+        h.update(r.stdout)
+    return h.hexdigest()[:12]
+
+
+def alive(pid):
+    """Running, and not a zombie: a stopped server this process started stays in the table until it is reaped."""
+    try:
+        os.kill(int(pid), 0)
+        return Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, ValueError, TypeError, IndexError):
+        return False
+
+
+def listener():
+    """The pid listening on the serving port, or None (from /proc: no ss or lsof needed)."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            for row in Path(table).read_text().splitlines()[1:]:
+                f = row.split()
+                if f[3] == "0A" and int(f[1].rsplit(":", 1)[1], 16) == PORT:
+                    inodes.add(f[9])
+        except (OSError, IndexError, ValueError):
+            pass
+    wanted = {f"socket:[{i}]" for i in inodes}
+    if not wanted:
+        return None
+    for proc in Path("/proc").iterdir():
+        if proc.name.isdigit():
+            try:
+                if any(os.readlink(fd) in wanted for fd in (proc / "fd").iterdir()):
+                    return int(proc.name)
+            except OSError:
+                pass
+    return None
+
+
+def ancestors():
+    out, pid = set(), os.getpid()
+    while pid > 1:
+        out.add(pid)
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def group_members(pgid):
+    out = []
+    for proc in Path("/proc").iterdir():
+        if proc.name.isdigit():
+            try:
+                if int((proc / "stat").read_text().rsplit(")", 1)[1].split()[2]) == pgid:
+                    out.append(int(proc.name))
+            except (OSError, ValueError, IndexError):
+                pass
+    return out
+
+
+def stop_server():
+    """Stop the server by the process group recorded when it started (never by a pattern: process_safety.md), and wait
+    until it is gone and the port is closed. A group that holds this process or one of its ancestors is never signalled."""
+    groups = set()
+    try:
+        groups.add(int(PIDFILE.read_text().strip()))
+    except (OSError, ValueError):
+        pass
+    pid = listener()
+    if pid:
+        try:
+            groups.add(os.getpgid(pid))
+        except OSError:
+            pass
+    mine = ancestors()
+    victims = []
+    for pgid in groups:
+        members = group_members(pgid)
+        if not members:
+            continue
+        if mine & set(members):                       # started without setsid: only the listener itself
+            if pid and pid not in mine:
+                victims.append(pid)
+                os.kill(pid, signal.SIGTERM)
+            continue
+        victims += members
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+    t0 = time.time()
+    while any(alive(p) for p in victims) or listener():
+        if time.time() - t0 > STOP_WAIT_S:
+            for p in victims:
+                if alive(p):
+                    try:
+                        os.kill(p, signal.SIGKILL)
+                    except OSError:
+                        pass
+            time.sleep(3)
+            break
+        time.sleep(1)
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]:          # reap the servers this process started
+            pass
+    except ChildProcessError:
+        pass
+    return bool(victims)
+
+
+def explore(*args, timeout=120):
+    try:
+        r = subprocess.run(["explore", *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, f"explore {args[0] if args else ''}: {e}"
+
+
+def policy_races():
+    """Whether the harness's policy has every window raced (`explore policy`: the adapter's policy.toml, which the
+    self-improving process revises; hermit/revise.py). False when the design manager does not say."""
+    code, said = explore("policy", "--json")
+    try:
+        return code == 0 and bool(json.loads(next((x for x in said.splitlines() if x.startswith("{")), "{}")).get("race"))
+    except ValueError:
+        return False
+
+
+def gpu_json(*args):
+    code, out = explore("gpu", *args)
+    try:
+        return json.loads(out) if code == 0 else None
+    except ValueError:
+        return None
+
+
+def benchmark_window():
+    """The benchmark window in force (a builder's or kda's `explore gpu`), or None."""
+    lease = gpu_json()
+    return lease if lease and lease.get("purpose") == "benchmark" and lease.get("by") != "main" else None
+
+
+def yield_gpu(held_only=False):
+    """Let one waiting benchmark (a builder's or kda's `explore gpu --wait`) take the gap, for its own minutes.
+
+    The server is stopped before this runs, so a waiting benchmark can take the window on its own before it is looked
+    for; a window already in force is waited for like a queued one. With held_only, only such a window is waited for
+    (the server is up, so a queued benchmark cannot start)."""
+    held = benchmark_window()
+    waiting = [] if held_only else (gpu_json("--requests") or [])
+    if not held and not waiting:
+        return
+    r = held or waiting[0]
+    say(f"{r.get('by')} is waiting for a GPU window" + (f" for {r.get('design')}" if r.get("design") else "")
+        + f" (at most {r.get('minutes')} min): it takes this gap")
+    t0, took = time.time(), bool(held)
+    start_by = float(os.environ.get("SE_WINDOW_IDLE_S", 60)) + 60
+    while time.time() - t0 < start_by + float(r.get("minutes") or 10) * 60 + 60:
+        lease = gpu_json()
+        if lease and lease.get("purpose") == "benchmark":
+            took = True
+        elif took or not any(x.get("pid") == r.get("pid") for x in gpu_json("--requests") or []):
+            return say("the window ended; the sweep goes on")
+        elif time.time() - t0 > start_by:
+            return say("the window did not start in time; the sweep goes on")
+        time.sleep(2)
+    say("the window ran over; the sweep goes on")
+
+
+def start_server(v):
+    env = {**os.environ, **v["env"]}
+    env.pop("SERVE_EXTRA_ARGS", None)
+    if v["extra"]:
+        env["SERVE_EXTRA_ARGS"] = shlex.join(v["extra"])
+    if LOG.is_file() and LOG.stat().st_size:
+        (RUNS / "servers").mkdir(parents=True, exist_ok=True)
+        shutil.move(str(LOG), str(RUNS / "servers" / f"before-{v['name']}.log"))   # a move: the log may be on another filesystem
+    with open(LOG, "wb") as log:
+        subprocess.Popen(["setsid", "bash", "-c", f"echo $$ > {shlex.quote(str(PIDFILE))}; exec bash serve.sh"],
+                         cwd=WORKDIR, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    r = subprocess.run([sys.executable, str(HERE / "wait-for"), "server", "--port", str(PORT), "--log", str(LOG),
+                        "--max", str(READY_MAX_S)], capture_output=True, text=True)
+    return r.returncode == 0, r.stdout.strip()
+
+
+BATCH_PREFILL = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] Prefill batch.*?#new-token: (\d+), #cached-token: (\d+)")
+BATCH_DECODE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] Decode batch.*?gen throughput \(token/s\): ([\d.]+)")
+RACE_MARGINS = ((0.6, 0.05), (0.5, 0.08), (0.4, 0.10))     # (share of the window, how far behind stops the run), the latest that applies
+RACE_POLL_S = 20
+
+
+def income_curve(text, prices, window):
+    """[(seconds into the window, dollars so far)] from a server's log: every prefill batch's new and cached tokens and
+    every decode batch's generation throughput, priced as the traffic prices them. The window starts at the first
+    prefill of real size (the launch's own probes are a few tokens)."""
+    events = []
+    for line in text.splitlines():
+        m = BATCH_PREFILL.match(line)
+        if m:
+            events.append((time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")), "p", int(m.group(2)), int(m.group(3))))
+            continue
+        m = BATCH_DECODE.match(line)
+        if m:
+            events.append((time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")), "d", float(m.group(2)), 0))
+    start = next((t for t, kind, a, b in events if kind == "p" and a + b >= 2000), None)
+    if start is None:
+        return []
+    total, out, last = 0.0, [], None
+    for t, kind, a, b in events:
+        if t < start or t > start + window:
+            continue
+        if kind == "p":
+            total += (a * prices["input"] + b * prices["cached_input"]) / 1e6
+        else:
+            if last is not None and t - last < 120:
+                total += a * (t - last) * prices["output"] / 1e6
+            last = t
+        out.append((t - start, total))
+    return out
+
+
+def earned_by(curve, seconds):
+    value = 0.0
+    for t, total in curve:
+        if t > seconds:
+            break
+        value = total
+    return value
+
+
+def race_verdict(new, old, window):
+    """(stop?, the share of the window reached, how far behind the earlier run at that point) for a run in flight."""
+    if not new or not old:
+        return False, 0.0, 0.0
+    reached = new[-1][0] / window
+    was = earned_by(old, new[-1][0])
+    behind = 1 - new[-1][1] / was if was > 0 else 0.0
+    for share, margin in RACE_MARGINS:
+        if reached >= share:
+            return behind > margin, reached, behind
+    return False, reached, behind
+
+
+def traffic_prices(script):
+    try:
+        return json.loads((Path(script).parent / "reference.json").read_text())["pricing_usd_per_million_tokens"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def incumbent(load, seed, window, skip):
+    """Return the highest-income prior passing run on `seed` and `window` that saved its `server.log`, across any load:
+    `(name, income, log_text, load)`. Comparing cumulative income at matching window fractions works across concurrency
+    levels so candidates probed at a new load can still be raced."""
+    best = None
+    for path in RUNS.glob("*/result.json"):
+        if path.parent.name == skip or not (path.parent / "server.log").is_file():
+            continue
+        try:
+            r = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        m = r.get("metrics") or {}
+        if r.get("gate") != 1 or float(m.get("duration_s") or m.get("window_seconds") or 0) != float(window):
+            continue
+        if seed is not None and m.get("seed") != seed:
+            continue
+        if best is None or (m.get("income_per_gpu_hour") or 0) > best[1]:
+            best = (path.parent.name, m.get("income_per_gpu_hour") or 0, path.parent / "server.log", m.get("concurrency"))
+    return (best[0], best[1], best[2].read_text(errors="replace"), best[3]) if best else None
+
+
+def summary(v):
+    try:
+        r = json.loads((RUNS / v["name"] / "result.json").read_text())
+    except (OSError, ValueError):
+        return None
+    m = r.get("metrics") or {}
+    return {"income": m.get("income_per_gpu_hour"), "gate": r.get("gate"), "slo_met": m.get("slo_met"),
+            "ttft_p90_s": m.get("ttft_p90_s"), "decode_p10_tps": m.get("stream_tps_p10"),
+            "completed": m.get("requests_completed"), "failed": m.get("requests_failed")}
+
+
+def line(v):
+    s = v.get("result")
+    if not s:
+        return f"{v['text']}: {v.get('status') or 'waiting'}" + (f" ({v['note']})" if v.get("note") else "")
+    slo = {True: "SLO met", False: "SLO MISSED"}.get(s.get("slo_met"), "SLO ?")
+    return (f"{v['text']}: ${s['income']}/GPU-h, gate {'pass' if s.get('gate') == 1 else 'FAIL'}, {slo}, TTFT p90 "
+            f"{s.get('ttft_p90_s')} s, decode p10 {s.get('decode_p10_tps')} tok/s, {s.get('completed')} done"
+            + (f", {s['failed']} failed" if s.get("failed") else "") + f"  [{v['name']}]")
+
+
+def save(state):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1))
+    os.replace(tmp, STATE)
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def running(state):
+    return bool(state) and not state.get("ended") and alive(state.get("pid"))
+
+
+def work(state):
+    """The sweep, in its own session. Whatever happens in it, the state says it ended and the .done file is written: a
+    `wait-for file` on that file, and `sweep --status`, would otherwise wait on a sweep that had died."""
+    try:
+        return run_variants(state)
+    except Exception as e:  # noqa: BLE001
+        say(f"sweep stopped on an error: {type(e).__name__}: {e}")
+        raise
+    finally:
+        if not state.get("ended"):
+            state["ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            save(state)
+        if not Path(state["done"]).exists():
+            Path(state["done"]).write_text(state["ended"] + "\n")
+
+
+def run_variants(state):
+    script, tenv = traffic_env()
+    stopping, current = [], []
+    prices = traffic_prices(script) if state.get("race") else None
+    try:
+        reference = json.loads((Path(script).parent / "reference.json").read_text())
+    except (OSError, ValueError):
+        reference = {}
+    default_seed = (reference.get("run") or {}).get("seed")
+    window = float(state.get("duration") or ((reference.get("parameters") or {}).get("duration_s") or {}).get("default") or 900)
+
+    def stop_now(*_):                                  # `sweep --stop --now`: the run in flight goes too
+        stopping.append("stopped")
+        for proc in current:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+    signal.signal(signal.SIGTERM, stop_now)
+    for k, v in enumerate(state["variants"], 1):
+        if stopping or STOP.exists():
+            v["status"] = "not run"
+            v["note"] = "the sweep was stopped"
+            continue
+        if engine_state() != state["engine"]:
+            say(f"the live engine at {ENGINE} changed during the sweep, so the remaining variants were not run: a variant "
+                f"on a changed engine measures two things. Edit in a worktree; run the rest again when the engine is settled.")
+            for rest in state["variants"][k - 1:]:
+                rest["status"], rest["note"] = "not run", "the live engine changed"
+            break
+        say(f"{k}/{len(state['variants'])} {v['text']}: restarting the server")
+        v["status"] = "starting"
+        save(state)
+        stop_server()
+        if state.get("yield"):
+            yield_gpu()
+        ok, said = start_server(v)
+        if not ok:
+            v["status"], v["note"] = "did not start", said.splitlines()[0][:200] if said else "no answer"
+            kept = RUNS / "servers" / f"failed-{v['name']}.log"
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            if LOG.is_file():
+                kept.write_bytes(LOG.read_bytes())
+            say(f"{v['text']}: the server did not start ({v['note']}); its log is {kept}. Next variant.")
+            stop_server()
+            save(state)
+            continue
+        out = RUNS / v["name"]
+        out.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, **tenv, "RESULT_DIR": str(out), "CONCURRENCY": v["load"]}
+        env.pop("DURATION_S", None)
+        env.pop("TRAFFIC_SEED", None)
+        if state.get("duration"):
+            env["DURATION_S"] = str(state["duration"])
+        if state.get("seed") is not None:
+            env["TRAFFIC_SEED"] = str(state["seed"])
+        if state.get("yield"):
+            yield_gpu(held_only=True)      # a window taken between the gap and the server start would refuse the run
+        code = 3
+        for attempt in (1, 2):                       # the agent's own `explore work` can replace the plan in between
+            c, said = explore("work", state["design"], "--try", f"sweep: {v['text']}", "--runs", "1", "--why", state["why"], "--queued")
+            if c != 0:
+                v["status"], v["note"] = "not planned", said[:300]
+                break
+            v["status"] = "running"
+            save(state)
+            with open(out / "traffic.log", "ab") as log:
+                proc = subprocess.Popen(["bash", script], env=env, stdout=log, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, start_new_session=True)
+                current[:] = [proc]
+                rival = state.get("race") and prices and incumbent(v["load"], state.get("seed") if state.get("seed") is not None else default_seed, window, v["name"])
+                if not rival:
+                    code = proc.wait()
+                else:
+                    old = income_curve(rival[2], prices, window)
+                    while proc.poll() is None:
+                        time.sleep(RACE_POLL_S)
+                        try:
+                            stop, reached, behind = race_verdict(income_curve(LOG.read_text(errors="replace"), prices, window), old, window)
+                        except OSError:
+                            continue
+                        if stop and proc.poll() is None:
+                            v["raced"] = {"against": rival[0], "its_income": rival[1], "its_load": rival[3], "stopped_at_share": round(reached, 2), "behind": round(behind, 3)}
+                            try:
+                                os.killpg(proc.pid, signal.SIGTERM)
+                            except OSError:
+                                pass
+                            break
+                    code = proc.wait()
+            if v.get("raced"):
+                r = v["raced"]
+                v["status"] = "stopped behind"
+                v["note"] = (f"raced against {r['against']} (${r['its_income']}/GPU-h at c={r['its_load']}, the best on this seed and window): {r['behind']:.0%} behind it at "
+                             f"{r['stopped_at_share']:.0%} of the window, by the server's log; stopped, about {(1 - r['stopped_at_share']) * window / 60:.0f} min back")
+                if LOG.is_file():
+                    (out / "server.log").write_bytes(LOG.read_bytes())
+                explore("fact", f"{state['design']}: its run `{v['text']}` was raced against {r['against']} and stopped {r['behind']:.0%} behind it at "
+                                f"{r['stopped_at_share']:.0%} of the window (the server's log, {out / 'server.log'}). No result was filed and nothing is "
+                                f"closed: `simulate diff` cannot read a stopped run, so compare its log with {r['against']}'s for the part that fell behind.",
+                        "--from", str(out / "server.log"), "--design", state["design"])
+                say(line(v))
+                save(state)
+                continue
+            if stopping:
+                break
+            refusal = (out / "traffic.log").read_text(errors="replace")[-600:]
+            if code != 3 or "not in the plan" not in refusal:
+                break
+        v["result"] = summary(v)
+        if stopping and not v["result"]:
+            v["status"], v["note"] = "stopped", "the sweep was stopped during this run"
+            save(state)
+            continue
+        if v.get("status") == "not planned":
+            say(f"{v['text']}: the design manager did not take the plan ({v['note']}). The sweep stops.")
+            save(state)
+            break
+        if code == 3 and not v["result"]:
+            v["status"], v["note"] = "refused", " ".join(refusal.split())[-300:]
+            say(f"{v['text']}: the traffic run was refused ({v['note']}). The sweep stops.")
+            save(state)
+            break
+        v["status"] = "done" if v["result"] else f"no result (traffic exited {code})"
+        if LOG.is_file():
+            (out / "server.log").write_bytes(LOG.read_bytes())
+        say(line(v))
+        save(state)
+    state["ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    save(state)
+    done = [v for v in state["variants"] if (v.get("result") or {}).get("gate") == 1 and v["result"].get("income")]
+    if done:
+        best = max(done, key=lambda v: v["result"]["income"])
+        say(f"sweep ended. Best: {line(best)}. Its server is "
+            + ("still up" if best is state["variants"][-1] and listener() else "not the one running")
+            + ". Promote it into serve.sh and system.json yourself, on a full-length run of the shipped serve.sh.")
+    else:
+        say("sweep ended with no passing run.")
+    Path(state["done"]).write_text(state["ended"] + "\n")
+
+
+def status(state):
+    if not state:
+        return print("No sweep has run here.")
+    head = "running" if running(state) else f"ended {state.get('ended') or '(its process is gone)'}"
+    print(f"Sweep for {state['design']} ({head}; log {state['log']}):")
+    for v in state["variants"]:
+        print("  " + line(v))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("variants", nargs="*", help='each "c=<load> [NAME=value ...] [--flag ...]"')
+    ap.add_argument("--design", help="the design these runs are filed under (config tuning: P2)")
+    ap.add_argument("--why", help="why these variants, from the evidence")
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--duration", type=int, help="DURATION_S for every variant: a probe, not a record")
+    ap.add_argument("--no-yield", action="store_true")
+    ap.add_argument("--race", action="store_true", help="stop a variant that is clearly behind the best earlier run on its seed and window (at any "
+                                                        "load), read from the server's log as the run goes (for engine candidates)")
+    ap.add_argument("--no-race", action="store_true", help="run every variant whole, whatever the harness's policy says (a finish run, a repeat)")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--now", action="store_true")
+    ap.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    state = load_state()
+    if a.status:
+        return status(state)
+    if a.stop:
+        if not running(state):
+            return print("No sweep is running.")
+        STOP.write_text("stop\n")
+        if a.now:
+            os.kill(state["pid"], signal.SIGTERM)
+        return print("The sweep ends after the run in flight." if not a.now else "The sweep was told to stop now.")
+    if a.foreground:                                  # the detached child
+        state["pid"] = os.getpid()
+        save(state)
+        return work(state)
+    if running(state):
+        sys.exit(f"sweep: one is running already (`sweep --status`; `sweep --stop` ends it after the run in flight).")
+    if not a.variants or not a.design or not a.why:
+        sys.exit("sweep: give --design P<k>, --why \"...\" and at least one variant, e.g. \"c=6 --flag value\"")
+    variants = [parse_variant(text, k) for k, text in enumerate(a.variants, 1)]
+    serve = WORKDIR / "serve.sh"
+    if not serve.is_file():
+        sys.exit(f"sweep: {serve} does not exist: the sweep measures variants of the shipped launch")
+    if any(v["extra"] for v in variants) and "SERVE_EXTRA_ARGS" not in serve.read_text(errors="replace"):
+        sys.exit(f"sweep: a variant adds launch flags, and {serve} has no place for them. End its launch line with "
+                 "${SERVE_EXTRA_ARGS:-} (acceptance leaves it unset), then start the sweep again.")
+    script, tenv = traffic_env()
+    if not script:
+        sys.exit("sweep: no traffic run.sh found under /traffic")
+    if "MODEL_PATH" not in tenv:
+        sys.exit("sweep: MODEL_PATH is not in the brief's traffic command or the environment: export it and start again")
+    code, said = explore("show", a.design)
+    if code != 0:
+        sys.exit(f"sweep: {a.design} is not a design in the design manager: {said[:200]}")
+    RUNS.mkdir(parents=True, exist_ok=True)
+    STOP.unlink(missing_ok=True)
+    stamp = time.strftime("%H%M%S", time.gmtime())
+    # Whether a window is raced when nobody asked is the harness's policy. A run that is needed whole takes --no-race.
+    raced = bool(a.race) or (not a.no_race and policy_races())
+    state = {"design": a.design, "why": a.why, "seed": a.seed, "duration": a.duration, "yield": not a.no_yield, "race": raced,
+             "variants": variants, "engine": engine_state(), "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+             "log": str(RUNS / f"sweep-{stamp}.log"), "done": str(RUNS / f"sweep-{stamp}.done")}
+    save(state)
+    with open(state["log"], "ab") as log:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--foreground"], stdout=log,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    minutes = len(variants) * ((a.duration or 900) / 60 + 6)
+    print(f"sweep started: {len(variants)} variant(s) under {a.design}, about {minutes:.0f} min; each result is filed as it "
+          f"lands, and `sweep --status` shows them. Log: {state['log']}. It ends with {state['done']} "
+          f"(to block on it: `wait-for file {state['done']} --max {int(minutes * 72)}`).\n"
+          "The GPU is busy and you are not: this is the time for the engine (read the code path of the largest loss, "
+          "write the next change in a worktree, brief a builder).")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

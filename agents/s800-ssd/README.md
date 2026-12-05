@@ -1,0 +1,17 @@
+# SSD (`agents/s800-ssd`)
+
+`agents/s800-ssd` is the full **Serving System Designer (SSD)** harness: its `run.sh`, lifecycle hooks (`hooks.py`), design manager (`skills/serving-plan/explore`), roofline and profiling scripts (`skills/*/`), Hermit outer loop (`hermit/`), engineer subagents (`subagents/`), and domain skill adapter (`adapter/`) all live in this directory. Its unit and integration suites run via `.venv/bin/python agents/s800-ssd/run_tests.py --quick` (`selftest.sh`, `skill_lint.py`, `test_hermit_stream.sh`, `test_outer_loop.py`, `test_adapter.sh`, and the `test_*` modules).
+
+## Two-Loop Architecture
+
+- **Inner loop (GPU-owning main agent):** Profiles the live deployment (`roofline`, `config_sprint.py`, `layer_cost.py`, `stage_clock.py`), maps where request time goes (`explore map`), picks the highest-expected-gain candidate from the design manager (`explore`), isolates engine builds in git worktrees (`explore build P<k>`), verifies request-local and outer-loop patches with fast paired checks (`quick-check` / `explore check`) and parity checks (`parity-check`, `echo-check`), and validates kept stacks on full AgentX traffic before `finish`.
+- **Outer loop (`hermit/`, CPU-only):** Runs concurrently via [Hermit](https://github.com/Infini-AI-Lab/hermit) (`hermit_method = "first-principles"`, `design_source = "catalog"`, `bench = true`). It reads the live evidence ledger, dispatches prior-art scouts and system designers to propose deployment-specific designs (`offers.json`), prepares top-ranked offer patches off the GPU (`builder.py`), requests paired quick checks from the inner loop (`bench.py` / `bench_worker.py`), and updates the search policy (`search_policy.py`, `policy.toml`).
+
+## Search Policy, Harness Moves, and Direction Reviews
+
+- **Search policy (`skills/serving-plan/search_policy.py`):** Reserves the next experiment for a prepared patch or redirects the next engine experiment after two consecutive paired misses in one skill or 45 minutes without a measured result. Redirects expire automatically, clear after a paired test in another skill, or lift when fresh measurement evidence is recorded.
+- **Online policy moves & direction reviews (`hermit_profile_focus = true`):** After each counted traffic run, the outer loop prices one-knob moves of `serving-plan/policy.toml` (`race`, `wait`, `focus`) on the Monte Carlo engagement simulator (`hermit/revise.py` over `hermit/engsim.py`) updated with this engagement's observed rates, committing moves whose expected deadline value clears simulation error (`hermit/pipeline.py`). When `focus` is active and the profile's largest bottleneck accounts for ≥30% of request time and ≥2× the planned target's share, `explore` installs `serving-plan/direction.md` and triggers a bounded literature/code scout (`hermit_scout = true`).
+
+## Domain Skill Catalogs & Records
+
+Each subsystem skill (`serving-engagement`, `serving-prefill`, `serving-decode`, `serving-cache`, `serving-scheduler`, `serving-speculative-decoding`, `serving-kernels`, `serving-fusion`, `serving-runtime`, `serving-specialize`) carries a `SKILL.md` diagnosis guide, runnable profiling/pricing scripts, and a `techniques.md` reference card deck indexed by signal (`techniques --signal ID`). Empirical patterns, negative results, and failure modes from prior engagements live in `adapter/records/` (`examples.md`, `negatives.md`, `failures.md`, `patterns.md`). All skill and record files are checked by `skill_lint.py` to prevent task-identity leakage or precision-lowering advice.

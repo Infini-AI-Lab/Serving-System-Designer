@@ -1,0 +1,63 @@
+{
+  "name": "deepseek",
+  "label": "DeepSeek Harness",
+  "process": "dsh",
+  "config": {
+    "dsh_version": "0.2.1-rc.5",
+    "dsh_foreground_s": 5,
+    "job_wait_max_s": 600,
+    "web_search_max": 400,
+    "context_window": 1048576,
+    "openrouter_routing": {"order": ["deepseek", "deepinfra/fp8"], "allow_fallbacks": false}
+  },
+  "home": {"var": "DSH_HOME", "path": "$AGENT_LOGS/dsh"},
+  "roots": [
+    {"path": "{home}"}
+  ],
+  "always_on": {"file": "s800-context.md", "name": "system prompt"},
+  "subagents": {"dir": "subagents"},
+  "hooks": {"file": "{home}/hooks.json", "main_only": true},
+  "key_env": "AGENT_API_KEY",
+  "preflight": {"path": "/v1/chat/completions", "shape": "messages"},
+  "process_safety": [
+    ["`claude -p --output-format stream-json …`", "`dsh --profile headless --json -`"],
+    ["`claude`", "`dsh`"]
+  ],
+  "preface": "preface.md",
+  "skill_names": "skill_names.py",
+  "capabilities": {
+    "subagent_events": false,
+    "reattaches_skills": false,
+    "hook_notes_native": false,
+    "compacts_silently": true,
+    "backgrounds_commands": true,
+    "job_slots": 10
+  },
+  "vocab": {
+    "skills_dir": "{root}/skills/",
+    "records_dir": "{root}/records/",
+    "skill_tool": "your `skill` tool",
+    "skills_intro": "Load one by name with your `skill` tool. It returns SKILL.md and nothing else, so the companion pages below\n({companions}) are read with `read`.",
+    "subagent_call": "your `subagent` tool, with the prompt: \"Read {role_file} and act as that role. {prompt}\"",
+    "subagent_ask": "your `subagent` tool, with a prompt that opens \"Read {role_file} and act as that role.\" and then asks: \"{prompt}\"",
+    "role_file": "{home}/subagents/{name}.md",
+    "job_wait": "`job_output` with wait true on the job you are waiting for blocks until it ends, and is not refused",
+    "job_kill": "`job_kill`",
+    "renamed_skill_row": "| the `{old}` skill | `{new}` in your `skill` tool (its files stay under `skills/{old}/`) |"
+  },
+  "notes": {
+    "config.dsh_version": "npm @deepseek-ai/dsh, with its hook plugin and protocol at the same version; patch_dsh.py's anchors are pinned to 0.2.1-rc.5",
+    "config.dsh_foreground_s": "seconds before a foreground command moves to a background job (bash-sandbox timeoutMs = maxTimeoutMs, profile.py)",
+    "config.job_wait_max_s": "the longest one blocking job_output read waits (tool-jobs maxWaitTimeoutMs, profile.py); dsh cuts a longer timeout_ms to it, and the s800 hook judges a read by it",
+    "config.web_search_max": "web searches per run through OpenRouter (about $0.008 each); search is on only on an OpenRouter endpoint (profile.py search_budget); a method with no search sets 0",
+    "config.context_window": "the model's whole context (DeepSeek V4.1 Flash: 1,048,576); left at 0 dsh assumes 262144",
+    "config.openrouter_routing": "OpenRouter provider routing for model calls (profile.py, patch_dsh.py): prefers DeepSeek's primary endpoint with DeepInfra FP8 as fallback and allow_fallbacks disabled. Because dsh sets maxRetries to 0, a single fallback prevents transient primary outages from ending the session while avoiding routing across heterogeneous quantizations or invalidating the prompt cache",
+    "always_on": "the system prompt (profile.py personaSuffix), not AGENTS.md: dsh keeps AGENTS.md as history that compaction folds away",
+    "subagents": "dsh has no named agents: each is a role file its `subagent` tool is told to read",
+    "hooks": "dsh fires Stop from the loop every agent shares, through dsh-hooks-claude-code, so hooks go through main_only.py",
+    "skill_names": "dsh loads only lowercase-hyphen names; KernelWiki would be refused",
+    "capabilities.subagent_events": "dsh files no subagent events: a subagent files its own report",
+    "capabilities.compacts_silently": "dsh runs no compaction hook; activity.py counts compactions in $AGENT_LOGS/context.json, which hooks.py reads",
+    "capabilities.job_slots": "a session has 10 places for running jobs; at the limit a command is refused (patch_dsh.py), not run"
+  }
+}

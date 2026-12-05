@@ -1,0 +1,10 @@
+# The engine (SGLang's image and version) is components/engine.toml's, the one pin every task shares.
+environment = "modal"
+gpu_type = "RTX-PRO-6000"                 # Modal's exact string; the client does not validate it, the server does
+gpu_desc = "1 × NVIDIA RTX PRO 6000 (96 GB)"
+gpus = 1
+cpus = 16                                 # a 27B model's weight load and tokenization want more host than the L4 box
+memory_mb = 131072
+# Supports `--mamba-full-memory-ratio`, DFLASH speculative decoding, the `qwen3_coder` tool parser, and the `qwen3_5`
+# architecture via SGLang 0.5.22.
+reference_args = ""

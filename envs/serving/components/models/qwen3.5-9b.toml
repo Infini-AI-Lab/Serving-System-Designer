@@ -1,0 +1,47 @@
+name = "Qwen3.5-9B"
+hf_repo = "Qwen/Qwen3.5-9B"
+revision = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+path = "/models/Qwen3.5-9B"
+
+# Hybrid attention, like the rest of the Qwen3.5 family: 32 layers with full_attention_interval 4, so 8 full
+# attention layers and 24 linear ones. The 8 attention layers carry 4 KV heads at head_dim 256 -- 16,384
+# elements per token, 32 KB/token in bf16 -- and the 24 linear layers hold mamba state instead.
+# max_position_embeddings is 262,144, matching this traffic's context limit.
+#
+# The customer's own launch flags, verbatim apart from the three the contract fixes (--model-path, --host,
+# --port) and ONE addition: --enable-cache-report, because the traffic prices cached input separately and
+# the number comes from usage.prompt_tokens_details.cached_tokens.
+#
+# Their command is `sglang serve`; we run the equivalent `python3 -m sglang.launch_server`.
+#
+# ONE substantive change: --mem-fraction-static 0.8 -> 0.9. At 0.8 the server's usable context was about
+# 198k tokens against this traffic's p100 prompt of 255,808, so the reference rejected the longest prompts
+# outright. At 0.9 a 255,808-token prompt is ACCEPTED (measured directly; 262,144 is not, which is the
+# model's max_position_embeddings). Concurrency improves too: max_running_requests 13 -> 18.
+#
+# Measured, six configs launched together on identical sandboxes (KV tokens / mamba K / max_running):
+#
+#   mem 0.80 ratio 0.9 (customer's)   231,312 / 69 / 13      mem 0.80 ratio 0.7   259,608 / 59 / 11
+#   mem 0.85 ratio 0.9                265,508 / 81 / 16      mem 0.85 ratio 0.7   295,376 / 70 / 14
+#   mem 0.90 ratio 0.9  <-- chosen    305,993 / 93 / 18      mem 0.90 ratio 0.7   338,902 / 80 / 16
+#
+# --mamba-full-memory-ratio is left at its default 0.9: it buys context by spending concurrent requests,
+# and mem-fraction buys both. Both 0.90 configs accept 255,808 identically, so the ratio change is unneeded.
+#
+# MEASURING THIS MODEL'S MEMORY: hold the GPU state fixed or you measure the card, not the flag. The pool is
+# sized from free memory sampled after weights load, and that varies between L40S instances -- the same
+# flags gave 270,066 tokens at "Load weight end avail mem=29.20 GB" and 231,312 at 26.22 GB, a 14% swing.
+# Two runs at the same state agreed to 0.06%. Always compare avail mem before comparing pools so instance-level
+# memory variance does not confound flag comparisons.
+#
+# The sizing path, verified against the v0.5.19 source:
+#   R       = free_after_weights - pre_model_load_memory * (1 - mem_fraction_static)
+#   B_mamba = R * r/(1+r)                              r = mamba_full_memory_ratio
+#   K       = (B_mamba - p(1+D)) / (p(1 + D/ratio))    ratio = 5 for extra_buffer with overlap
+#   max_running_requests = K // ratio;  tokens = (R - mamba_state - intermediate) // 32768
+# mem_fraction_static is monotone INCREASING in the pool.
+
+reference_args = """--reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 \
+--speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer \
+--enable-flashinfer-allreduce-fusion --mem-fraction-static 0.9 --enable-cache-report"""

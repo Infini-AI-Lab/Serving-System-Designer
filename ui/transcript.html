@@ -1,0 +1,250 @@
+<!-- The inspector: what an agent thought, said, called and got back. Served by ui/server.py from 127.0.0.1. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>transcript · serving-env</title>
+<style>
+  :root {
+    --bg: #fbfaf8; --panel: #fff; --ink: #1c1b19; --muted: #6b6762; --line: #e4e0da; --sunk: #f4f1ec;
+    --accent: #7c4a2d; --ok: #2f6f4f; --bad: #9b2c2c; --think: #6a5b8c;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #17161a; --panel: #1f1e23; --ink: #ece9e4; --muted: #9c968e; --line: #33313a; --sunk: #191820;
+      --accent: #d9a273; --ok: #79c39b; --bad: #e08585; --think: #b3a3d6;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #17161a; --panel: #1f1e23; --ink: #ece9e4; --muted: #9c968e; --line: #33313a; --sunk: #191820;
+    --accent: #d9a273; --ok: #79c39b; --bad: #e08585; --think: #b3a3d6;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 80px; }
+  header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  h1 { font-size: 19px; margin: 0; letter-spacing: -0.01em; }
+  h1 a { color: var(--muted); text-decoration: none; font-weight: 400; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .bar { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 12px 0 10px;
+         border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+  .chips { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  .chip { font: inherit; font-size: 12.5px; color: inherit; background: var(--panel); cursor: pointer;
+          border: 1px solid var(--line); border-radius: 999px; padding: 5px 12px; }
+  .chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .chip:disabled { opacity: .4; cursor: not-allowed; }
+  .chip .n { opacity: .65; margin-left: 5px; font-variant-numeric: tabular-nums; }
+  input[type=search], select { font: inherit; color: inherit; background: var(--panel);
+          border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+  input[type=search] { flex: 1; min-width: 180px; }
+  .ev { border-left: 3px solid var(--line); padding: 2px 0 2px 12px; margin: 9px 0; }
+  .ev.reasoning { border-color: var(--think); }
+  .ev.tool_call { border-color: var(--accent); }
+  .ev.tool_result { border-color: var(--line); }
+  .ev.tool_result.error { border-color: var(--bad); }
+  .ev.message { border-color: var(--ok); }
+  .ev.compaction { border-color: var(--bad); }
+  .meta { display: flex; gap: 9px; align-items: baseline; font-size: 12px; color: var(--muted);
+          flex-wrap: wrap; }
+  .kind { font-weight: 700; letter-spacing: .04em; text-transform: uppercase; font-size: 10.5px; }
+  .reasoning .kind { color: var(--think); } .tool_call .kind { color: var(--accent); }
+  .message .kind { color: var(--ok); } .compaction .kind { color: var(--bad); }
+  .name { font-family: var(--mono); color: var(--ink); font-size: 12px; }
+  pre { font-family: var(--mono); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap;
+        word-break: break-word; background: var(--sunk); border: 1px solid var(--line); border-radius: 8px;
+        padding: 9px 11px; margin: 5px 0 0; max-height: 22em; overflow: auto; }
+  .ev.reasoning pre { background: transparent; border: none; padding: 4px 0 0; color: var(--think);
+        max-height: none; }
+  .more { font: inherit; font-size: 12px; background: none; border: none; color: var(--accent);
+          cursor: pointer; padding: 3px 0 0; text-decoration: underline; }
+  .rule { display: flex; align-items: center; gap: 10px; color: var(--bad); font-size: 12px;
+          margin: 18px 0; font-weight: 600; }
+  .rule::before, .rule::after { content: ""; flex: 1; height: 1px; background: var(--bad); opacity: .35; }
+  mark { background: #ffe58a; color: #1c1b19; border-radius: 2px; }
+  .empty { color: var(--muted); padding: 26px 0; text-align: center; font-size: 13.5px; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 4px; }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1><a href="/">console</a> / <span id="title">transcript</span></h1>
+    <span class="sub" id="meta"></span>
+  </header>
+
+  <div class="bar">
+    <div class="chips">
+      <button class="chip" id="k-reasoning" aria-pressed="true" data-kind="reasoning">reasoning<span class="n"></span></button>
+      <button class="chip" id="k-message" aria-pressed="true" data-kind="message">messages<span class="n"></span></button>
+      <button class="chip" id="k-tool_call" aria-pressed="true" data-kind="tool_call">tool calls<span class="n"></span></button>
+      <button class="chip" id="k-tool_result" aria-pressed="true" data-kind="tool_result">results<span class="n"></span></button>
+      <button class="chip" id="k-attachment" aria-pressed="false" data-kind="attachment">attachments<span class="n"></span></button>
+      <select id="who"><option value="">every agent</option></select>
+      <input type="search" id="q" placeholder="search text, tool name…  (/)">
+      <button class="chip" id="live" aria-pressed="true" title="follow the run as it works">● live</button>
+    </div>
+    <div class="note" id="note"></div>
+  </div>
+
+  <div id="list"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const params = new URLSearchParams(location.search);
+let RUN = params.get("run") || "", DATA = null;
+
+function highlight(text, q) {
+  const safe = esc(text);
+  if (!q) return safe;
+  try {
+    return safe.replace(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), m => `<mark>${m}</mark>`);
+  } catch { return safe; }
+}
+
+function stamp(t) {
+  if (!t) return "";
+  const d = new Date(t);
+  return isNaN(d) ? "" : d.toISOString().slice(11, 19);
+}
+
+// A live run's transcript reaches disk on the runner's sync, every ~20 s, so polling is the honest cadence --
+// there is nothing faster to subscribe to. Re-render whole rather than append: the parser groups events by
+// source file, so a subagent appearing mid-run inserts a block rather than extending the tail, and an append
+// would silently misplace it. ~3k events is a few hundred KB of HTML; the browser does not notice.
+function atBottom() {
+  return window.innerHeight + window.scrollY >= document.body.offsetHeight - 120;
+}
+
+async function poll() {
+  if ($("live").getAttribute("aria-pressed") !== "true") return;
+  try {
+    const d = await (await fetch(`/api/runs/${encodeURIComponent(RUN)}/transcript`)).json();
+    const grew = (d.events || []).length !== (DATA?.events || []).length;
+    const stuck = atBottom();
+    DATA = d;
+    updateCounts(d);
+    if (grew) {
+      render();
+      if (stuck) window.scrollTo(0, document.body.scrollHeight);   // follow only if already following
+    }
+    $("live").textContent = d.phase === "done" ? "finished" : `● live · ${(d.events || []).length}`;
+  } catch { /* a sync in flight, or the server restarting: try again next tick */ }
+}
+
+function render() {
+  if (!DATA) return;
+  const q = $("q").value.trim();
+  const who = $("who").value;
+  const on = new Set([...document.querySelectorAll(".chip[data-kind]")]
+    .filter(c => c.getAttribute("aria-pressed") === "true").map(c => c.dataset.kind));
+
+  const rows = DATA.events.filter(e => {
+    if (e.kind === "compaction") return true;           // always a landmark
+    if (!on.has(e.kind)) return false;
+    if (who && e.agent !== who) return false;
+    if (q) {
+      const hay = `${e.text || ""} ${e.name || ""} ${e.role || ""}`.toLowerCase();
+      if (!hay.includes(q.toLowerCase())) return false;
+    }
+    return true;
+  });
+
+  const list = $("list");
+  if (!rows.length) { list.innerHTML = `<div class="empty">Nothing matches.</div>`; return; }
+
+  list.innerHTML = rows.map(e => {
+    if (e.kind === "compaction")
+      return `<div class="rule">context compacted${e.agent !== "main" ? " · " + esc(e.agent) : ""}</div>`;
+    const label = { reasoning: "reasoning", message: "message", tool_call: "tool", tool_result: "result",
+                    attachment: "attached" }[e.kind] || e.kind;
+    const name = e.name || e.role || "";
+    const clipped = e.full_len
+      ? `<button class="more" data-line="${e.line}" data-block="${e.block ?? -1}" data-agent="${esc(e.agent)}">
+           show all ${e.full_len.toLocaleString()} characters</button>` : "";
+    return `<div class="ev ${e.kind}${e.error ? " error" : ""}">
+      <div class="meta">
+        <span class="kind">${label}</span>
+        ${name ? `<span class="name">${esc(name)}</span>` : ""}
+        ${e.error ? `<span style="color:var(--bad)">error</span>` : ""}
+        ${e.redacted ? `<span>redacted by the provider</span>` : ""}
+        ${e.agent !== "main" ? `<span>${esc(e.agent)}</span>` : ""}
+        <span style="margin-left:auto">${stamp(e.t)}</span>
+      </div>
+      <pre>${highlight(e.text, q)}</pre>${clipped}</div>`;
+  }).join("");
+
+  list.querySelectorAll(".more").forEach(b => b.onclick = async () => {
+    const u = `/api/runs/${encodeURIComponent(RUN)}/block?agent=${encodeURIComponent(b.dataset.agent)}` +
+              `&line=${b.dataset.line}&block=${b.dataset.block}`;
+    b.textContent = "loading…";
+    try {
+      const r = await (await fetch(u)).json();
+      b.previousElementSibling.innerHTML = highlight(r.text || "", q);
+      b.remove();
+    } catch { b.textContent = "could not load"; }
+  });
+}
+
+function updateCounts(d) {
+  const c = d.counts || {};
+  for (const chip of document.querySelectorAll(".chip[data-kind]")) {
+    const n = c[chip.dataset.kind] || 0;
+    chip.querySelector(".n").textContent = n ? n.toLocaleString() : "0";
+    // Only force a chip off the first time it is empty. A live run starts with no reasoning and no tool calls;
+    // re-disabling on every poll would fight the reader, who may have turned one on deliberately.
+    if (!n && !chip.dataset.seen) chip.setAttribute("aria-pressed", "false");
+    if (n) chip.dataset.seen = "1";
+    chip.disabled = !n;
+  }
+}
+
+async function load() {
+  if (!RUN) {
+    const runs = (await (await fetch("/api/runs")).json()).runs || [];
+    if (!runs.length) { $("list").innerHTML = `<div class="empty">No runs on disk yet.</div>`; return; }
+    RUN = runs[0].run_id;                                  // newest, so the page is useful with no arguments
+  }
+  $("title").textContent = RUN;
+  let d;
+  try { d = await (await fetch(`/api/runs/${encodeURIComponent(RUN)}/transcript`)).json(); }
+  catch { $("list").innerHTML = `<div class="empty">Could not read that run.</div>`; return; }
+  DATA = d;
+
+  $("meta").textContent = [d.task, d.agent, d.phase,
+    d.reward != null ? `reward ${d.reward}` : null].filter(Boolean).join(" · ");
+
+  updateCounts(d);
+  // A model that emits no reasoning is normal, not a fault in this page -- say which it is, because an empty
+  // pane looks the same either way and only one of the two is worth chasing.
+  $("note").textContent = ((d.counts || {}).reasoning || 0) === 0
+    ? "No reasoning blocks in this transcript — this model or provider did not emit any. Everything else is unaffected."
+    : "";
+
+  const who = $("who");
+  (d.sources || []).map(s => s.label).filter((v, i, a) => a.indexOf(v) === i)
+    .forEach(l => { const o = document.createElement("option"); o.value = o.textContent = l; who.appendChild(o); });
+  if ((d.sources || []).length < 2) who.style.display = "none";
+
+  render();
+}
+
+document.querySelectorAll(".chip[data-kind]").forEach(c => c.onclick = () => {
+  c.setAttribute("aria-pressed", c.getAttribute("aria-pressed") === "true" ? "false" : "true");
+  render();
+});
+$("q").oninput = render;
+$("who").onchange = render;
+$("live").onclick = () => {
+  const on = $("live").getAttribute("aria-pressed") !== "true";
+  $("live").setAttribute("aria-pressed", String(on));
+  $("live").textContent = on ? "● live" : "paused";
+  if (on) poll();
+};
+setInterval(poll, 15000);
+document.onkeydown = e => {
+  if (e.key === "/" && document.activeElement !== $("q")) { e.preventDefault(); $("q").focus(); }
+  if (e.key === "Escape" && document.activeElement === $("q")) { $("q").value = ""; render(); $("q").blur(); }
+};
+load();
+</script>

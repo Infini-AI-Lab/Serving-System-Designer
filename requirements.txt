@@ -1,0 +1,22 @@
+# Host Python dependencies (Python 3.12+) for the runner, task store, operator console,
+# execution backends, Hermit outer loop, and test suites.
+#
+# Recommended setup (via uv):
+#   ./setup.sh
+# Or manually with uv:
+#   uv venv --python ">=3.12" .venv
+#   uv pip install --python .venv/bin/python -r requirements.txt
+#
+# Note: third_party/harbor uses an isolated venv (~/.cache/hermit/harbor-venv, provisioned
+# automatically by ./setup.sh via `uv venv` + `uv pip install -e third_party/harbor`).
+# Task plugins pin their own in-container dependencies under envs/serving/components/*/requirements.txt.
+
+huggingface-hub>=0.26.0
+modal==1.5.0
+daytona==0.220.0
+mcp==2.2.0
+jsonschema==4.26.0
+PyYAML==6.0.3
+packaging>=24.0
+pytest>=8.0.0
+-e ./third_party/hermit

@@ -1,0 +1,5 @@
+name = "Inkling-2-Mini"
+hf_repo = "thinkingmachines/Inkling-2-Mini"
+revision = "c9d028302cd0f035fdf8e7e91f089a4ce94d2195"
+path = "/models/Inkling-2-Mini"
+reference_args = "--tp 1 --ep 1 --attention-backend fa4 --bf16-gemm-backend torch --dtype bfloat16 --page-size 128 --grammar-backend xgrammar --reasoning-parser inkling --tool-call-parser inkling2 --speculative-algorithm DSPARK --context-length 262144 --mem-fraction-static 0.80"

@@ -1,0 +1,79 @@
+1
+00:00:00,450 --> 00:00:09,502
+On one H200 serving Qwen3.8, the default launch earns $25.51/h; after 10 hours with SSD, it earns $105.56/h.
+
+2
+00:00:09,632 --> 00:00:15,313
+Meet Serving System Designer: Dual-Loop Agent Harness for Specialized LLM Serving.
+
+3
+00:00:15,640 --> 00:00:20,937
+Maximizing serving revenue under strict latency targets takes far more than flag tuning.
+
+4
+00:00:21,067 --> 00:00:28,562
+Across six frontier models, the winning speedup shifts between model-specific paths, custom kernels, caches, and speculative decoding.
+
+5
+00:00:28,890 --> 00:00:36,321
+Why do single-loop agents fall into config tuning? On one clock, every hour spent designing leaves the GPU idle.
+
+6
+00:00:36,451 --> 00:00:44,116
+Each replay takes 20 minutes, and unscreened engine guesses collapse from 67% wins on edit #1 to 0% after edit #3.
+
+7
+00:00:44,246 --> 00:00:52,786
+Changing flags needs zero design and never breaks builds — so agents retreat to flags (just 2/39 late engine runs).
+
+8
+00:00:53,120 --> 00:00:57,415
+SSD decouples designing from building across two concurrent loops.
+
+9
+00:00:57,545 --> 00:01:05,744
+Off the GPU, a Hermit outer loop reads the ledger, researches papers and engines, stages patches, and adapts search policy.
+
+10
+00:01:05,874 --> 00:01:12,238
+On the GPU, the inner loop profiles live bottlenecks and pulls the top candidate from a shared design manager.
+
+11
+00:01:12,570 --> 00:01:19,510
+Before running a full replay, a 4-minute paired check against the parent filters regressions while verifying output parity.
+
+12
+00:01:19,640 --> 00:01:27,263
+At the deadline, delivered files are rebuilt in a clean container and graded on unseen seeds across 5 capability gates.
+
+13
+00:01:27,590 --> 00:01:35,426
+In the web console, an operator configures the workload, 5 behavior gates, model, GPU backend, token prices, and 10h budget.
+
+14
+00:01:35,760 --> 00:01:40,076
+SSD benchmarks the reference launch and locks in p90 TTFT and p10 streaming decode SLOs.
+
+15
+00:01:41,510 --> 00:01:47,767
+During optimization, the live design board tracks every build against the incumbent alongside outer-loop offers.
+
+16
+00:01:47,897 --> 00:01:55,306
+On Qwen3.8, stacking a zero-copy verification fix (+80%), an FP8 kernel (+34%), and a host cache tier (+30%) compounds gains.
+
+17
+00:01:56,560 --> 00:02:04,119
+In acceptance, the clean-room rebuild passes all 5/5 gates across 3 unseen seeds, reaching $105.56/GPU-h (4.14×).
+
+18
+00:02:04,450 --> 00:02:14,462
+Across all 6 H200 deployments, SSD earns 1.80–4.14× the reference launch and 1.34–3.70× 10-hour SMAC auto-tuning.
+
+19
+00:02:14,592 --> 00:02:22,769
+Controlled 4-hour ablations confirm concurrent loops deliver 1.72× the revenue of single-loop or alternating runs.
+
+20
+00:02:23,098 --> 00:02:27,371
+Serving System Designer is open source under Apache-2.0.

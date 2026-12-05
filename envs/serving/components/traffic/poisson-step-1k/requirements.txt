@@ -1,0 +1,4 @@
+# Built into /opt/serving-env/venvs/poisson-step-1k at image build time.
+aiohttp==3.13.2
+transformers==5.17.0
+jinja2==3.1.6

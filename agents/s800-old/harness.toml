@@ -1,0 +1,155 @@
+name = "s800-old"
+description = "The S800 method on a swappable CLI (Claude Code by default; its drivers are agents/_lib/cli/): the optimization-loop materials, a KDA kernel subagent, one engineer subagent per serving project (SGLang, vLLM, TensorRT-LLM, FlashInfer, FlashAttention, DeepGEMM, TokenSpeed, LMCache, Dynamo, Mirage) with prsearch, and a finish gate that asks for evidence before an early stop."
+
+[config]                                  # defaults; override with runner --set key=value
+harness = "claude-code"                   # the CLI that runs the method: claude-code | codex | deepseek (agents/_lib/cli/<name>/)
+# The CLI's own pins and settings are its driver's defaults (agents/_lib/cli/<harness>/driver.json `config`), merged under
+# this table by the runner: version (claude-code), codex_version (codex), dsh_version, dsh_foreground_s and web_search_max
+# (deepseek), and context_window (every CLI: 1048576, the model's whole context). Set one here or with --set to override it.
+resume_after_finish = true                # a finish with more than 15 min left is set aside and the session resumed (agents/_lib/harness.sh)
+subagents_off = "vllm-engineer,trtllm-engineer,dynamo-engineer,mirage-engineer,tokenspeed-engineer"   # disable unused project-engineer roles to reduce tool-list overhead
+model = "accounts/fireworks/models/glm-5p3"
+base_url = "https://api.fireworks.ai/inference"   # Claude Code appends /v1/messages
+# OpenRouter speaks the same Anthropic Messages API, and the key for it is picked up automatically (see
+# [secrets]). The same model:  --set model=z-ai/glm-5.3      --set base_url=https://openrouter.ai/api
+# A different one:              --set model=anthropic/claude-opus-5 --set base_url=https://openrouter.ai/api
+effort = "max"                            # low | medium | high | xhigh | max
+max_budget_usd = 0                        # enforced by claude-code only: codex and dsh have no spending limit; 0: no limit and no flag
+min_start_credit_usd = 15                 # minimum remaining OpenRouter balance (USD, scaled by budget) required to start a
+                                          # 12-hour run (runner/credit.py); runs that exhaust credit mid-flight park until topped up
+max_retries = 0                           # failed sessions in a row before giving up; 0: retry until the deadline
+price_usd_per_mtok = []                   # [input, output, cache read, cache write] $/Mtok for a model Claude Code
+                                          # does not know; empty keeps its own (agents/_lib/harness.sh)
+notes_wait_s = 1200                       # Stop hook: how long to wait for running work before nudging the agent
+
+# S800's own settings.
+hermit_stream = true                      # Enable online harness adaptation via the Hermit stream (agents/s800-old/hermit).
+                                          # When true, a background learner on the agent's model applies validated revisions
+                                          # to a run-local copy of S800's adapter based on completed experiments. When false
+                                          # (or if Hermit is not installed), S800 runs with static adapter materials.
+                                          # Override per run with `--set hermit_stream=false`.
+hermit_package = "hermit-harness==0.2.0"  # Hermit package installed into /opt/hermit by install.sh (requires Python >= 3.12);
+                                          # set to empty to skip installing Hermit and disable the stream.
+# Stream execution model: `run.sh` arms the stream, and `explore` triggers a detached check (at most once every 45 s)
+# at completed benchmarks and saved checkpoints (`finish`). Each check evaluates time accounting and policy moves in code
+# (`agents/s800-old/hermit/evolver/self_improving.py`, `revise.py`, `accounts.py`). A check that produces a validated change
+# records a step as a new adapter version laid over the live install without pausing the agent, subject to
+# `hermit_cooldown_min`. Steps take one of three forms:
+#   policy     adjust one knob in `skills/serving-plan/policy.toml` based on forward engagement simulation
+#   ability    add a named CLI tool built by the reviewer and validated on the engagement's files
+#   rule       update a skill page for a recurring decision error (observed at least twice)
+# Checks with no actionable change (or reviewer passes that produce no valid artifact) do not record a step, emit no
+# text-only advisory, and start no cooldown; after three empty reviewer passes, reviewer invocations stop for the run.
+# Changes are gated by minimum impact thresholds and bounded by `hermit_cap_min`, `hermit_budget_min`,
+# `hermit_budget_usd`, and `hermit_freeze_min`.
+hermit_method = "self-improving"          # "self-improving" (policy simulation + targeted synthesis) or "rrsi"
+                                          # (legacy analyst/proposer/replay/critic pipeline, retained for comparison)
+hermit_review = "targeted"                # "targeted": code attributes GPU and agent time over the last two hours
+                                          # (`accounts.py`), handles policy-addressable losses via `policy.toml`, and
+                                          # invokes the reviewer model only for non-policy losses above the impact bar;
+                                          # follow-up accounting two runs later evaluates whether the change helped.
+                                          # "always": invoke an unconstrained model review at every check (ablation mode).
+# Build-line concurrency (`hooks.py`, `accounts.py`, `builder.py`). Because the GPU runs one traffic window at a time,
+# candidate patches for subsequent windows should be built while traffic is running:
+#   - `hooks.py` (`wait_moved`): converts long foreground waits into background waits when `explore line` has an open
+#     design and a free builder slot, notifying the agent once per traffic run (active even when `hermit_stream = false`).
+#   - `accounts.py` (`unbuilt`): tracks foreground wait minutes with no active subagent or builder while non-config
+#     designs remain unbuilt.
+#   - `builder.py`: when `unbuilt` persists after an initial notice, launches a background project-engineer builder
+#     (`explore build`) for the next open design, bounded by `--build-usd` ($60 total, $25 per builder) and disabled
+#     during the finish freeze or when `--build false` is passed to `stream.py`.
+# Policy adaptation (`adapter/skills/serving-plan/policy.toml`, `hermit/engsim.py`, `hermit/revise.py`). Policy knobs
+# control default window racing, target concurrent builders, rework priority and attempt caps, foreground-wait backgrounding,
+# and automatic designer refills when the build line empties. Each policy step simulates the remaining engagement under
+# single-knob moves using prior rates updated with run-local observations, validates the updated `policy.toml` via the
+# adapter check, and commits it as an adapter revision. Non-policy losses (checks, flat runs, crashes, repetitive shell
+# handwork) are routed to the reviewer to add a tool or rule to the same adapter.
+hermit_cooldown_min = 30                  # minimum minutes (scaled to a 12-hour engagement) between recorded revisions
+hermit_budget_usd = 40                    # total USD cap across all self-improving steps; 0 disables the cap
+# Schedule and limits for the `rrsi` pipeline (`agents/s800-old/hermit/pipeline.py`). Updates trigger at agent decision
+# points: every `hermit_every_min` after at least two completed main benchmarks, after `hermit_review_gap_min` on a
+# three-run plateau or filed failure/plan (`hermit_on_failure`, `hermit_on_plan`), or 10 minutes after an explicit
+# `explore advise` request (`hermit_on_ask`). Candidate edits are tested via decision replay and critic review, retrying
+# up to `hermit_candidates` times on rejection. Time limits (`hermit_cap_min` per update, `hermit_budget_min` total,
+# `hermit_freeze_min` before deadline) scale with engagement duration and bound learner compute without pausing the agent.
+hermit_every_min = 90
+hermit_review_gap_min = 30
+hermit_on_failure = true
+hermit_on_plan = true                     # a step or decision the agent files (what it runs next) opens an update after
+                                          # the gap: a review that speaks against a planned run is worth most before its
+                                          # traffic window is spent
+hermit_on_ask = true                      # `explore advise "..."`: the agent asks at a decision it is unsure of, and the
+                                          # next update answers it. It never waits: the answer comes with its next step
+hermit_on_kept = true                     # a main benchmark that set a new best: the agent keeps a version and chooses
+                                          # what comes next
+hermit_on_failed_run = true               # a main benchmark that failed its gate
+hermit_stall_min = 60                     # no main benchmark completed for this long: an update opens by the clock. An
+                                          # agent that is stuck files nothing another trigger could open on (0: never)
+hermit_freeze_min = 60                    # no review opens this close to the deadline, less one review's clock (the finish phase)
+hermit_cap_min = 30
+hermit_max_updates = 8
+hermit_max_attempts = 24                  # updates tried, follow-ups included. Once hermit_max_updates changes are deployed
+                                          # the stream goes on as the reviewer: its updates are the review, and propose nothing
+hermit_budget_min = 240                   # the time all updates may take together: the stream's own clock for the run
+hermit_candidates = 5                     # max candidate proposals per failure or gap; each retry incorporates prior rejection reasons
+hermit_probe_effort = "max"               # reasoning effort for decision-replay probe sessions (empty uses the agent's own effort);
+                                          # probes run concurrently to match the agent's decision-making depth without serial latency
+hermit_yield_at = 0.75                    # the stream gives way to the agent (agents/s800-old/hermit/yielding.py): at or over
+                                          # this share of one of the account's usage windows, as Claude Code reports it,
+                                          # no update opens; and once the account refused a session, the agent's or the
+                                          # learner's, the stream ends for the run. Its sessions run at the lowest CPU
+                                          # priority. The engagement's time is the agent's: the stream takes none of it.
+hermit_scout = false                      # before each designer session the process starts, a short search session (the prior-art role:
+                                          # related code, pull requests, the literature) whose sources are the designer's first input
+# Editable adapter surface per revision (`hermit_max_files = 0` sets no file-count cap, while `hermit_max_added_words`
+# bounds added words per touched file). When `hermit_surface` is empty, revisions may edit any skill's `SKILL.md`,
+# companion pages under `serving-engagement`, `serving-measurement`, `serving-specialize`, and `serving-plan`
+# (`failures.md`, `reference.md`, `leap.md`, `horizon.md`), subagent role pages (`agents/*.md`), and `tunables.toml`.
+# Pass space-separated paths or globs to override (include the default patterns explicitly if they should remain open,
+# e.g. `"skills/serving-plan/codebook.json skills/serving-plan/codebook.md ADAPTER.md"`).
+hermit_surface = ""
+hermit_max_files = 0
+hermit_anneal_words = 15                  # RRSI's annealed edit budget: each change deployed in an engagement lowers the
+                                          # next one's words by this, to half of hermit_max_added_words at the least
+hermit_growth_words = 500                 # RRSI's cost rule: the net words the adapter may gain in one engagement; past
+                                          # it a change replaces text. Every word is read by every later agent
+hermit_learner_model = ""                 # the model of the learner's analysts, proposer, researcher and critic; empty:
+hermit_learner_effort = ""                # the agent's own model and effort. The replay's probes are always the agent's
+hermit_max_added_words = 150
+finish_gate = true                        # ask for evidence when the agent finishes with time to spare
+memory_reason_required = true             # short reasons for authored lifecycle changes; trace collection is automatic
+finish_gate_fraction = 0.05               # a finish stands when less than this share of the budget is left ...
+finish_floor_s = 2100                     # ... or less than one full validation cycle (server boot, full traffic window,
+                                          # and test suite, ~35 min), whichever is larger, capped at one third of the budget.
+checkpoint_fractions = [0.25, 0.5, 0.75]  # when to show the agent where exploration stands
+
+# Per-model scaffold profiles: `default` is merged with `profile` (if set), else the profile matching the model ID
+# (e.g. `deepseek` for `deepseek/...` on any CLI), else `harness`. Higher `build_attempts` enforces additional
+# recorded build retries for models whose builders tend to exit early without producing a patch.
+# Evaluate profile changes via `explore budget` time-from-brief-to-first-run per design rather than single-run income.
+[config.profiles.default]
+build_attempts = 2                                      # recorded failures before a builder may stop without a patch
+
+[config.profiles.deepseek]
+build_attempts = 3
+
+[secrets]                                 # variable in the sandbox = where the runner reads it on the host
+# One variable, several providers: the entry whose match_base_url appears in the configured base_url wins, so
+# switching endpoint with --set picks up the right key and nothing else has to change. An entry with no
+# match_base_url is the fallback, which is how a provider neither line names is still reachable.
+AGENT_API_KEY = [
+    # Claude models on Claude Code: an explicit AGENT_API_KEY wins; else this server's own Claude Code login (runner/claude_login.py).
+    { match_base_url = "api.anthropic.com", env = "AGENT_API_KEY", claude_login = "~/.claude/.credentials.json" },
+    # GPT models on the Codex CLI with a ChatGPT account: this server's own Codex login (runner/codex_login.py). Named by
+    # its endpoint: --set harness=codex --set base_url=https://chatgpt.com/backend-api/codex --set model=gpt-6.1-terra
+    { match_base_url = "chatgpt.com", codex_login = "~/.codex/auth.json" },
+    { match_base_url = "openrouter.ai", env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+    { match_base_url = "fireworks.ai",  env = "FIREWORKS_API_KEY",  file = "~/.fireworks_api_key" },
+    { env = "AGENT_API_KEY" },
+]
+# Optional: prsearch reads GITHUB_TOKEN when present (about 10 searches a minute without one). Deliberately not read
+# from a file such as ~/.github_token: a developer's token can usually push to their repositories, and the agent is
+# root in the sandbox with an open network. Export a read-only, public-repo token as PRSEARCH_GITHUB_TOKEN to use one.
+GITHUB_TOKEN = [
+    { env = "PRSEARCH_GITHUB_TOKEN", optional = true },
+]

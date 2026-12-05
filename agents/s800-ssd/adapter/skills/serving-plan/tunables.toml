@@ -1,0 +1,28 @@
+# The method's settings: the few numbers the design manager decides by. Values calibrated on seventeen
+# development engagements (development measurements only). The Hermit learner may move one inside its
+# range, on evidence from this run's records; the design manager clamps every value to its range whatever this file says.
+#
+# name = value              # what it decides                                                        [range]
+gain_floor = 0.055          # a gain counts above max(this share of income, win_sigma repeat spreads)  [0.02, 0.10]
+win_sigma = 1.41            # ... the repeat spreads of this run; one bar keeps a step and calls a review [1.0, 3.0]
+review_after_unpaid = 3     # candidate runs in a row with no gain, across designs, before a review   [2, 6]
+sprint_runs = 4             # config sprint: this many variants, more only while the last one paid     [2, 6]
+sprint_cap = 6              # ... and never more than this                                             [4, 10]
+finish_runs_long = 1        # full-window runs in the finish of an engagement of eight hours or more   [1, 3]
+                            # (one: what ships, on a dev seed the search never used)
+finish_runs_short = 1       # ... of a shorter one                                                     [1, 2]
+finish_slack = 1.0          # the finish phase is this many times its measured work                    [1.0, 1.5]
+finish_margin_min = 5       # ... plus this many minutes                                               [0, 30]
+finish_max_min = 60         # ... and never more than this many minutes                               [30, 120]
+sprint_min = 90             # ... and ends this many minutes (of a 12-hour engagement) after the first     [30, 180]
+                            # counted run at the latest; after it a config run is only the load step after
+                            # a kept engine change, or the finish's
+workflow_hold = 1           # 1: the design manager refuses a run off the workflow (config after the       [0, 1]
+                            # sprint, a run past repeats_max on one unchanged engine, a second profile of
+                            # one engine) and names the next step; 0: it only says so
+design_gain_min = 5         # percent: an offer's best case must reach it, and a design under it waits     [0, 20]
+                            # while a priced candidate at twice its expected gain is open
+proposal_pool = 6           # the outer loop's proposals the main agent works from at once: the rest,   [2, 20]
+                            # lowest expected gain on what binds now first, are evicted from its reminders
+repeats_max = 2             # counted runs of one design on one unchanged engine, seed and load,        [1, 3]
+                            # outside the finish (another seed is a hedge and goes ahead)

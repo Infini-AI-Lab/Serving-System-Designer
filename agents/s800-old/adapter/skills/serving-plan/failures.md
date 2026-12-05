@@ -1,0 +1,30 @@
+# Failure causes, with their preconditions
+
+What went wrong in earlier engagements, written as a cause with the condition under which it holds, so that the next
+engagement recognises the situation instead of repeating the attempt. The single, concrete mistakes behind these, and newer ones
+seen once so far, are in [negatives.md](negatives.md). Nothing here says "do not try X": it says what X
+needs, and what happens without it. Entries come from reviewing earlier engagements on these tasks, and later through
+the continual-learning loop (`evaluation_results/continuous.py`); each recurred in at least two runs, and names them as
+run keys. All numbers are development measurements. Record a new failure in your own engagement with
+`explore fail "..." --from M12 --cause "..."`; then look in the related projects for how they solved it (`refs grep`,
+`prsearch`), because the next attempt of that design waits for that research.
+
+| id | cause | precondition | what happens without it | seen in |
+|---|---|---|---|---|
+| W1 | Batch-dependent numerics (`--enable-mixed-chunk`, a retiled GDN or GEMM kernel, a fused cast off by 1 ulp) | greedy outputs identical at batch 1 and at a full batch, and the behaviour tests run on a server that has just served a traffic window | the idle server passes the tests, the loaded one drifts: answers shorten toward the length floor, long-context answers truncate | dense hybrid runs (five, three different agents) |
+| W2 | A load chosen on light sessions | the heaviest dev session held for a full window at that load; device plus host sized for load x the p90 per-lane working set (about 584k tokens) | heavy sessions fall to 61-70% hit and a decode p10 of 8-17 tok/s; income halves from c=6 to c=8 | dense hybrid runs (three) |
+| W3 | Reading the state pool wrong | free and cached state slots read from the boot log; slots per running request counted | `#cached-token: 0` with speculation was taken for a speculation bug (it was no slots left for checkpoints); low peak occupancy was taken for an idle pool (retention is what matters) | dense hybrid runs (three) |
+| W4 | Host memory taken from the machine, not the sandbox | every host-tier size computed from `/sys/fs/cgroup/memory.max` (`roofline` prints it) | a ratio of 2.0, or an explicit size above the limit, is OOM-killed mid-run | three runs, both hybrids |
+| W5 | A static memory budget with no headroom | "avail mem" read after graph capture, 5-7 GB left for lazily loaded Triton kernels, one 150k-token prefill smoke before a full-length run | mem-fraction 0.92-0.95 with 16-32k chunks OOMs mid-run; one crash cost a whole 900 s run | five runs across both models |
+| W6 | Speculating deeper before the verify scratch is freed | ReplaySSM, the fold or lossless verify first | each extra draft token takes state slots (216 -> 176) and the step grows faster than acceptance (DFLASH 16: accept 1.7-3.7, step 33 -> 51 ms) | four runs |
+| W7 | Admission that refuses cold work | cold work reordered, never refused | primers open sessions: refusing them starves lanes ($3.69); a cold-giant cap put TTFT p90 at 35 s | two MoE hybrid runs |
+| W8 | Changes judged one at a time on a weak base | the base that binds fixed first (slow prefill, slots), then the changes together | SPF, smaller chunks and a decode interval each lost alone on slow prefill and won together on a fixed base | dense hybrid runs (two) |
+| W9 | A variant measured on a base other than its own | the variant's launch command and engine tree differ from its base measurement only by the change (diff both) | two confounded changes lost 40% and could not be told apart; a draft tree's loss was priced on an experimental server it could never ship on (N6) | a dense hybrid run, an MoE hybrid run |
+| W10 | Deferring prefill for decode on closed-loop lanes | open-loop arrivals, or a deferral priced against the lane's next request; mixed chunking off; a threshold outside the measured decode batch range | the running batch shrinks and prompt throughput collapses (about 84k to 15k tok/s); with mixed chunking on it only adds latency (-10%) (N7) | a dense hybrid run, an MoE hybrid run |
+| W11 | Short windows | 900 s windows on several seeds before a decision | 150-360 s windows overstate income by 3-18%; a +9% knob was -5% at full length | four runs |
+| W12 | Config tuning past its local optimum | a design above config built and run once the flags stop setting new bests | 30-47 config runs and no engine run; 7 h of 300 s flag A/Bs inside a 42% run-to-run swing | four DeepSeek runs (now the breakout) |
+| W13 | Closing a design on one attempt or a mis-sized probe | two attempts on a changed engine; the probe sized right (`--hicache-size` over-sizes the state share about 1.8x) | the host tier closed after one write_through run that write_back would have won | two DeepSeek runs |
+| W14 | Two clients or servers on one GPU | one server per GPU, its pid file under `/workspace`, `/health` before traffic, nothing else on the GPU (`nvidia-smi`) | two chains killed each other's servers; a shared `/tmp/server.pid` let two clients hit one server; a foreign job on the GPU spoiled a whole session of runs | four runs |
+| W15 | A flag that the build never reads | `grep -rn` for the flag's field in `/ref/sglang` before planning on it | `--num-continuous-decode-steps` changed nothing in 0.5.19; `--enable-two-batch-overlap` needs attention DP | two runs |
+| W16 | A kernel already at its ceiling | `roofline` shows the kernel below its HBM or tensor ceiling first | tuned MoE configs were 1.4-1.9x alone and flat end to end (decode MoE at 92-97% of HBM) | three MoE hybrid runs |
+| W17 | A load step judged on income alone | the higher load's money map and TTFT read beside its income; the design against what newly binds there run before the load is written off | the load one step up lost on five times the cache thrash, was dropped, and the delivered patch against that thrash never ran; another run went past the knee and earned less at a higher load | two runs |

@@ -1,0 +1,34 @@
+name = "s800-minimal"
+description = "The guidance comparison's other arm: s800-old's Claude Code loop with two reference skills and the engagement's rules (anti-hacking, the clock, measured judgement) -- no method, no design manager, no subagents, no finish gate."
+
+# Everything that is not guidance matches agents/s800-old, so a difference in score is a difference in guidance: the same
+# CLI version, model routing, effort, budget and retry policy. Its brief is the facts brief, which removes the coaching
+# from the brief as well (the runner uses `brief` below unless --brief says otherwise). The other arm is agents/s800-old,
+# unchanged, with the standard brief. agents/check_parity.py holds the settings every arm shares to agents/s800-old's.
+brief = "facts"
+
+[config]                                  # defaults; override with runner --set key=value
+harness = "claude-code"                   # the CLI, as agents/s800-old names it: claude-code | deepseek (dsh)
+# The CLI's pins and settings (version, dsh_version, dsh_foreground_s, context_window) are its driver's defaults, the same
+# agents/s800-old runs on (agents/_lib/cli/<harness>/driver.json), merged under this table by the runner.
+resume_after_finish = true                # a finish with more than 15 min left is set aside and the session resumed (agents/_lib/harness.sh)
+model = "accounts/fireworks/models/glm-5p3"
+base_url = "https://api.fireworks.ai/inference"   # Claude Code appends /v1/messages
+effort = "max"                            # low | medium | high | xhigh | max
+max_budget_usd = 0
+min_start_credit_usd = 15                 # as agents/s800-old (runner/credit.py)
+max_retries = 0                           # failed sessions in a row before giving up; 0: retry until the deadline
+price_usd_per_mtok = []                   # [input, output, cache read, cache write] $/Mtok for a model Claude Code
+                                          # does not know; empty keeps its own (agents/_lib/harness.sh)
+
+[secrets]                                 # variable in the sandbox = where the runner reads it on the host
+AGENT_API_KEY = [
+    # Claude models on Claude Code: an explicit AGENT_API_KEY wins; else this server's own Claude Code login (runner/claude_login.py).
+    { match_base_url = "api.anthropic.com", env = "AGENT_API_KEY", claude_login = "~/.claude/.credentials.json" },
+    # GPT models on the Codex CLI with a ChatGPT account: this server's own Codex login (runner/codex_login.py). Named by
+    # its endpoint: --set harness=codex --set base_url=https://chatgpt.com/backend-api/codex --set model=gpt-6.1-terra
+    { match_base_url = "chatgpt.com", codex_login = "~/.codex/auth.json" },
+    { match_base_url = "openrouter.ai", env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+    { match_base_url = "fireworks.ai",  env = "FIREWORKS_API_KEY",  file = "~/.fireworks_api_key" },
+    { env = "AGENT_API_KEY" },
+]

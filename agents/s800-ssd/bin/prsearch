@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""prsearch: search and read pull requests across the LLM inference engines and their kernel libraries.
+
+    prsearch repos                                       the aliases
+    prsearch search "fp8 moe gemm" [--repos sglang,vllm] [--state merged|open|closed|all] [--since 2026-01-01]
+                                   [--limit 20] [--sort updated|created|comments] [--in title|body|comments]
+    prsearch show sglang 12345 [--files] [--diff] [--comments] [--max-lines 400]
+    prsearch commits "chunked prefill" [--repos sglang] [--limit 20]
+
+A repo is an alias (sglang, vllm, trtllm, flashinfer, flashattention, ...) or any owner/name. With no --repos, search
+covers the default engine set. Uses GitHub's REST API with GITHUB_TOKEN / GH_TOKEN when set (5000 requests/hour,
+30 searches/minute); without one it still works, at 60 requests/hour and 10 searches/minute.
+
+Read the PR, not just its title: `show --files` says what it touched, `show --diff` how, `show --comments` what the
+reviewers measured or objected to -- often the part that says whether it applies to your hardware and version.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://api.github.com"
+ALIASES = {
+    "sglang": "sgl-project/sglang",
+    "vllm": "vllm-project/vllm",
+    "trtllm": "NVIDIA/TensorRT-LLM", "tensorrt-llm": "NVIDIA/TensorRT-LLM",
+    "flashinfer": "flashinfer-ai/flashinfer",
+    "flashattention": "Dao-AILab/flash-attention", "flash-attention": "Dao-AILab/flash-attention",
+    "fa": "Dao-AILab/flash-attention",
+    "deepgemm": "deepseek-ai/DeepGEMM", "deepep": "deepseek-ai/DeepEP", "flashmla": "deepseek-ai/FlashMLA",
+    "cutlass": "NVIDIA/cutlass", "triton": "triton-lang/triton", "pytorch": "pytorch/pytorch",
+    "lmdeploy": "InternLM/lmdeploy", "mooncake": "kvcache-ai/Mooncake", "dynamo": "ai-dynamo/dynamo",
+    "tokenspeed": "lightseekorg/tokenspeed", "lmcache": "LMCache/LMCache", "mirage": "mirage-project/mirage",
+}
+DEFAULT = ["sglang", "vllm", "trtllm", "flashinfer", "flashattention", "tokenspeed", "lmcache", "mirage", "dynamo"]
+
+
+def repo(name):
+    return ALIASES.get(name.lower(), name)
+
+
+def token():
+    # The environment only (agents/s800-ssd/harness.toml: PRSEARCH_GITHUB_TOKEN). Not a token file: a developer's own token
+    # can usually push, and this tool also runs on a developer's host.
+    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
+
+def get(path, accept="application/vnd.github+json", params=None, raw=False):
+    url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    headers = {"Accept": accept, "User-Agent": "t800-prsearch", "X-GitHub-Api-Version": "2022-11-28"}
+    tok = token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                data = r.read()
+                return data.decode("utf-8", "replace") if raw else json.loads(data)
+        except urllib.error.HTTPError as e:
+            body = e.read()[:300].decode("utf-8", "replace")
+            if e.code in (403, 429) and ("rate limit" in body.lower() or e.headers.get("Retry-After")):
+                wait = int(e.headers.get("Retry-After") or 0) or max(5, int(e.headers.get("X-RateLimit-Reset", 0) or 0)
+                                                                      - int(time.time()))
+                if wait > 120 or attempt == 3:
+                    sys.exit(f"prsearch: GitHub rate limit ({'authenticated' if tok else 'anonymous: set GITHUB_TOKEN'});"
+                             f" retry in {wait}s")
+                time.sleep(wait)
+                continue
+            if e.code in (502, 503, 504) and attempt < 3:
+                time.sleep(3 * (attempt + 1))
+                continue
+            sys.exit(f"prsearch: {e.code} for {path}: {' '.join(body.split())}")
+        except urllib.error.URLError as e:
+            if attempt == 3:
+                sys.exit(f"prsearch: cannot reach GitHub ({e.reason})")
+            time.sleep(3 * (attempt + 1))
+
+
+def clip(text, n):
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def cmd_repos(_a):
+    width = max(map(len, ALIASES))
+    for k, v in ALIASES.items():
+        print(f"{k:<{width}}  {v}{'   (default)' if k in DEFAULT else ''}")
+
+
+def cmd_search(a):
+    repos = [repo(r) for r in (a.repos.split(",") if a.repos else DEFAULT)]
+    q = [a.query, "is:pr"] + [f"repo:{r}" for r in repos]
+    if a.state == "merged":
+        q.append("is:merged")
+    elif a.state in ("open", "closed"):
+        q.append(f"is:{a.state}")
+    if a.since:
+        q.append(f"updated:>={a.since}")
+    if a.within:
+        q.append(f"in:{a.within}")
+    res = get("/search/issues", params={"q": " ".join(q), "sort": a.sort, "order": "desc", "per_page": min(a.limit, 100)})
+    items = res.get("items", [])[: a.limit]
+    print(f"{res.get('total_count', 0)} PRs match; showing {len(items)} (sorted by {a.sort})\n")
+    for it in items:
+        r = it["repository_url"].split("/repos/")[1]
+        alias = next((k for k, v in ALIASES.items() if v == r), r)
+        pr = it.get("pull_request") or {}
+        labels = ",".join(l["name"] for l in it.get("labels", []))[:60]
+        print(f"[{alias} #{it['number']}] {it['title']}")
+        when = (f"merged {pr['merged_at'][:10]}" if pr.get("merged_at") else
+                f"closed {it['closed_at'][:10]}" if it.get("closed_at") else "open")
+        print(f"    {when} · created {it['created_at'][:10]} · updated {it['updated_at'][:10]} · {it['user']['login']} · {it.get('comments', 0)} comments"
+              + (f" · {labels}" if labels else ""))
+        if a.body and it.get("body"):
+            print(f"    {clip(it['body'], 240)}")
+        print(f"    {it['html_url']}")
+    if items:
+        print(f"\nRead one: prsearch show <repo> <number> --files --comments   (add --diff for the code)")
+
+
+def cmd_show(a):
+    r = repo(a.repo)
+    pr = get(f"/repos/{r}/pulls/{a.number}")
+    state = "merged " + pr["merged_at"][:10] if pr.get("merged_at") else pr["state"]
+    print(f"{r} #{pr['number']}: {pr['title']}")
+    print(f"{state} · opened {pr['created_at'][:10]} by {pr['user']['login']} · +{pr['additions']}/-{pr['deletions']} "
+          f"in {pr['changed_files']} files · base {pr['base']['ref']} · {pr['html_url']}")
+    labels = ", ".join(l["name"] for l in pr.get("labels", []))
+    if labels:
+        print(f"labels: {labels}")
+    print("\n" + (pr.get("body") or "(no description)").strip()[: a.max_chars])
+    if a.files or a.diff:
+        files = get(f"/repos/{r}/pulls/{a.number}/files", params={"per_page": 100})
+        print(f"\n--- files ({len(files)}) ---")
+        for f in files:
+            print(f"  {f['status']:<9} +{f['additions']:<5} -{f['deletions']:<5} {f['filename']}")
+    if a.diff:
+        diff = get(f"/repos/{r}/pulls/{a.number}", accept="application/vnd.github.diff", raw=True)
+        lines = diff.splitlines()
+        if a.path:
+            keep, on = [], False
+            for line in lines:
+                if line.startswith("diff --git"):
+                    on = a.path in line
+                if on:
+                    keep.append(line)
+            lines = keep
+        print(f"\n--- diff ({len(lines)} lines{', ' + a.path if a.path else ''}) ---")
+        print("\n".join(lines[: a.max_lines]))
+        if len(lines) > a.max_lines:
+            print(f"... {len(lines) - a.max_lines} more lines (--max-lines, or --path to one file)")
+    if a.comments:
+        conv = get(f"/repos/{r}/issues/{a.number}/comments", params={"per_page": 100})
+        review = get(f"/repos/{r}/pulls/{a.number}/comments", params={"per_page": 100})
+        print(f"\n--- discussion ({len(conv)} comments, {len(review)} review comments) ---")
+        for c in conv[-a.max_comments:]:
+            print(f"* {c['user']['login']} {c['created_at'][:10]}: {clip(c['body'], 600)}")
+        for c in review[-a.max_comments:]:
+            print(f"* [review {c.get('path', '')}] {c['user']['login']}: {clip(c['body'], 400)}")
+
+
+def cmd_commits(a):
+    repos = [repo(r) for r in (a.repos.split(",") if a.repos else DEFAULT)]
+    res = get("/search/commits", params={"q": " ".join([a.query] + [f"repo:{r}" for r in repos]),
+                                         "sort": "committer-date", "order": "desc", "per_page": min(a.limit, 100)})
+    items = res.get("items", [])[: a.limit]
+    print(f"{res.get('total_count', 0)} commits match; showing {len(items)}\n")
+    for it in items:
+        msg = it["commit"]["message"].splitlines()[0]
+        print(f"[{it['repository']['full_name']} {it['sha'][:10]}] {msg}")
+        print(f"    {it['commit']['committer']['date'][:10]} · {it['html_url']}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="prsearch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("repos").set_defaults(fn=cmd_repos)
+    s = sub.add_parser("search")
+    s.add_argument("query")
+    s.add_argument("--repos", help=f"comma-separated aliases or owner/name (default: {','.join(DEFAULT)})")
+    s.add_argument("--state", choices=["all", "open", "closed", "merged"], default="all")
+    s.add_argument("--since", help="updated on or after YYYY-MM-DD (an old PR touched recently matches; see its created/merged date)")
+    s.add_argument("--in", dest="within", choices=["title", "body", "comments"])
+    s.add_argument("--sort", choices=["updated", "created", "comments"], default="updated")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--body", action="store_true", help="show the first lines of each description")
+    s.set_defaults(fn=cmd_search)
+    sh = sub.add_parser("show")
+    sh.add_argument("repo")
+    sh.add_argument("number", type=int)
+    sh.add_argument("--files", action="store_true")
+    sh.add_argument("--diff", action="store_true")
+    sh.add_argument("--path", help="with --diff: only files whose path contains this")
+    sh.add_argument("--comments", action="store_true")
+    sh.add_argument("--max-lines", type=int, default=400)
+    sh.add_argument("--max-chars", type=int, default=4000, help="of the description")
+    sh.add_argument("--max-comments", type=int, default=15)
+    sh.set_defaults(fn=cmd_show)
+    c = sub.add_parser("commits")
+    c.add_argument("query")
+    c.add_argument("--repos")
+    c.add_argument("--limit", type=int, default=20)
+    c.set_defaults(fn=cmd_commits)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

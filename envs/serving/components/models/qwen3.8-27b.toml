@@ -1,0 +1,30 @@
+name = "Qwen3.8-27B"
+hf_repo = "Qwen/Qwen3.8-27B"
+revision = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+path = "/models/Qwen3.8-27B"
+
+# DFLASH speculative decoding: the reference serves with a draft model, so the draft weights are baked
+# into the image alongside the target (see env.py). 3.8 GB against the target's 55.6 GB.
+draft_hf_repo = "incoai/Qwen3.8-27B-DFlash2"
+draft_revision = "015e795645c74b1a0eeef3b570031fb62e769bc5"
+draft_path = "/models/Qwen3.8-27B-DFlash2"
+
+# The customer's own launch flags, verbatim apart from the three the contract fixes: --model-path, --host
+# and --port (the contract is 127.0.0.1:8000; theirs was 0.0.0.0:30000). --enable-cache-report is added
+# because the traffic scores cached input separately and the metric comes from usage.cached_tokens.
+#
+# ONE substantive change: --mamba-full-memory-ratio 6.08 -> 1.25. At 6.08 the mamba state pool took 21.0 GB
+# and left the KV cache 3.5 GB, so max_total_num_tokens was 88,544 -- below this traffic's MEDIAN prompt of
+# 88,768, and the server rejected "Input length exceeds the maximum allowed length" for 50.1% of the 68,266
+# requests. The completion gate is 0.99, so the reference could not have passed at any load. At 1.25 the KV
+# pool is ~10.9 GB (~273k tokens), clearing the p100 prompt of 255,808 with headroom; mamba keeps ~13.7 GB,
+# which caps max_running_requests near 14.
+#
+# --reasoning-parser / --tool-call-parser do nothing for the scored traffic, which posts /v1/completions
+# with token ids; they are kept because they are part of what the customer runs, and math500 may use chat.
+reference_args = """--trust-remote-code --enable-cache-report \
+--kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.85 --attention-backend flashinfer \
+--chunked-prefill-size 2048 --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+--mamba-full-memory-ratio 1.25 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype bfloat16 \
+--speculative-algorithm DFLASH --speculative-draft-model-path /models/Qwen3.8-27B-DFlash2 \
+--speculative-num-draft-tokens 8"""

@@ -1,0 +1,19 @@
+name = "openhands"
+description = "OpenHands CLI headless, driven turn by turn: the brief from a file, then --resume --last until the deadline."
+
+[config]                                  # defaults; override with runner --set key=value
+version = "1.16.0"                        # pypi `openhands` (the CLI; `openhands-ai` is the SDK)
+model = "openrouter/z-ai/glm-5.3"         # litellm format, as LLM_MODEL expects
+base_url = "https://openrouter.ai/api/v1"
+turn_timeout_s = 3600
+max_retries = 5
+
+[secrets]
+# Either provider: the entry whose match_base_url appears in the configured base_url wins. The last entry
+# is this harness's own default, for a config that names no base_url at all.
+AGENT_API_KEY = [
+    { match_base_url = "openrouter.ai", env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+    { match_base_url = "fireworks.ai",  env = "FIREWORKS_API_KEY",  file = "~/.fireworks_api_key" },
+    { env = "AGENT_API_KEY" },
+    { env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+]

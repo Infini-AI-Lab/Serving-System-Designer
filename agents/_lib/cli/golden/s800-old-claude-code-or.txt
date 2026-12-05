@@ -1,0 +1,493 @@
+##### AGENT_CONFIG
+{
+ "base_url": "https://openrouter.ai/api",
+ "checkpoint_fractions": [
+  0.25,
+  0.5,
+  0.75
+ ],
+ "context_window": 1048576,
+ "effort": "max",
+ "finish_floor_s": 2100,
+ "finish_gate": true,
+ "finish_gate_fraction": 0.05,
+ "harness": "claude-code",
+ "hermit_anneal_words": 15,
+ "hermit_budget_min": 240,
+ "hermit_budget_usd": 40,
+ "hermit_candidates": 5,
+ "hermit_cap_min": 30,
+ "hermit_cooldown_min": 30,
+ "hermit_every_min": 90,
+ "hermit_freeze_min": 60,
+ "hermit_growth_words": 500,
+ "hermit_learner_effort": "",
+ "hermit_learner_model": "",
+ "hermit_max_added_words": 150,
+ "hermit_max_attempts": 24,
+ "hermit_max_files": 0,
+ "hermit_max_updates": 8,
+ "hermit_method": "self-improving",
+ "hermit_on_ask": true,
+ "hermit_on_failed_run": true,
+ "hermit_on_failure": true,
+ "hermit_on_kept": true,
+ "hermit_on_plan": true,
+ "hermit_package": "hermit-harness==0.2.0",
+ "hermit_probe_effort": "max",
+ "hermit_review": "targeted",
+ "hermit_review_gap_min": 30,
+ "hermit_scout": false,
+ "hermit_stall_min": 60,
+ "hermit_stream": true,
+ "hermit_surface": "",
+ "hermit_yield_at": 0.75,
+ "job_wait_max_s": 600,
+ "max_budget_usd": 0,
+ "max_output_tokens": 65536,
+ "max_retries": 1,
+ "memory_reason_required": true,
+ "min_start_credit_usd": 15,
+ "model": "acme/deepseek-x",
+ "notes_wait_s": 1200,
+ "openrouter_routing": {
+  "allow_fallbacks": false,
+  "order": [
+   "deepseek",
+   "deepinfra/fp8"
+  ]
+ },
+ "price_usd_per_mtok": [],
+ "profiles": {
+  "deepseek": {
+   "build_attempts": 3
+  },
+  "default": {
+   "build_attempts": 2
+  }
+ },
+ "resume_after_finish": true,
+ "subagents_off": "vllm-engineer,trtllm-engineer,dynamo-engineer,mirage-engineer,tokenspeed-engineer",
+ "version": "2.1.322"
+}
+
+##### argv
+-p --output-format stream-json --verbose --permission-mode bypassPermissions --effort max --settings <ROOT>/w/s800-old-claude-code-or/logs/settings.json
+-p --output-format stream-json --verbose --permission-mode bypassPermissions --continue --effort max --settings <ROOT>/w/s800-old-claude-code-or/logs/settings.json
+
+##### the CLI's environment, beyond the test's (values only where they are settings)
+AGENT_API_KEY
+AGENT_CONFIG
+AGENT_LOGS
+ANTHROPIC_API_KEY
+ANTHROPIC_BASE_URL=https://openrouter.ai/api
+ANTHROPIC_DEFAULT_HAIKU_MODEL
+ANTHROPIC_DEFAULT_OPUS_MODEL
+ANTHROPIC_DEFAULT_SONNET_MODEL
+ANTHROPIC_MODEL=acme/deepseek-x
+BASH_DEFAULT_TIMEOUT_MS
+BASH_MAX_TIMEOUT_MS
+CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+CLAUDE_CODE_EXTRA_BODY={"provider": {"order": ["deepseek", "deepinfra/fp8"], "allow_fallbacks": false}}
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576
+CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536
+CLAUDE_CODE_SUBAGENT_MODEL=acme/deepseek-x
+CLAUDE_CONFIG_DIR=<ROOT>/w/s800-old-claude-code-or/logs/claude
+DSH_PROFILE_HOME
+HTTPS_PROXY
+IS_SANDBOX=1
+KDA_SKILLS_DIR
+OLDPWD
+S800_ADAPTER
+SE_SCRATCH
+SLASH_COMMAND_TOOL_CHAR_BUDGET=40000
+TASK_CONTEXT
+TASK_CONTRACT
+TASK_DEADLINE
+TASK_DONE_CMD
+TASK_INSTRUCTION
+TASK_WORKDIR
+https_proxy
+
+##### settings.json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py stop", "timeout": 3600}]}], "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py pre-tool-use", "timeout": 3600}]}], "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py post-tool-use", "timeout": 3600}]}], "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py session-start", "timeout": 3600}]}], "PreCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py pre-compact", "timeout": 3600}]}], "PostCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py post-compact", "timeout": 3600}]}], "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py subagent-stop", "timeout": 3600}]}]}}
+
+##### home/.claude: files (= as the method has it, ~ changed by the install, ? not the method's)
+~ CLAUDE.md
+~ agents/deepgemm-engineer.md
+~ agents/designer.md
+~ agents/flashattention-engineer.md
+~ agents/flashinfer-engineer.md
+~ agents/kda.md
+~ agents/lmcache-engineer.md
+~ agents/prior-art.md
+~ agents/reviewer.md
+~ agents/sglang-engineer.md
+= process_safety.md
+= skills/learned-tools/SKILL.md
+= skills/serving-cache/SKILL.md
+~ skills/serving-engagement/SKILL.md
+= skills/serving-engagement/method.md
+~ skills/serving-engagement/time.md
+= skills/serving-fundamentals/SKILL.md
+= skills/serving-fundamentals/machine
+= skills/serving-fundamentals/workload.py
+= skills/serving-fusion/SKILL.md
+= skills/serving-hicache/SKILL.md
+= skills/serving-kernels/SKILL.md
+= skills/serving-kernels/kbench
+= skills/serving-measurement/SKILL.md
+= skills/serving-measurement/echo-check
+= skills/serving-measurement/parity-check
+= skills/serving-measurement/profile-traffic
+= skills/serving-measurement/profiling.md
+= skills/serving-measurement/roofline
+= skills/serving-measurement/sweep
+= skills/serving-measurement/wait-for
+~ skills/serving-plan/SKILL.md
+= skills/serving-plan/codebook.json
+= skills/serving-plan/codebook.md
+= skills/serving-plan/codebook_page.py
+~ skills/serving-plan/designs.md
+= skills/serving-plan/detectors.py
+= skills/serving-plan/engine_checked.json
+= skills/serving-plan/explore
+= skills/serving-plan/explore_seed.json
+= skills/serving-plan/failures.md
+= skills/serving-plan/layer_priors.json
+= skills/serving-plan/leap.md
+= skills/serving-plan/loops.py
+= skills/serving-plan/memory_trace.py
+= skills/serving-plan/negatives.md
+= skills/serving-plan/patterns.md
+= skills/serving-plan/reference.md
+= skills/serving-plan/simulate
+= skills/serving-research/SKILL.md
+= skills/serving-scheduler/SKILL.md
+= skills/serving-specialize/SKILL.md
+= skills/serving-specialize/architectures.md
+= skills/serving-specialize/deepinfer.md
+= skills/serving-specialize/moe.md
+= skills/serving-speculative-decoding/SKILL.md
+
+##### home/.claude/CLAUDE.md (against its source)
+@@ -121 +121 @@
+-`serving-kernels`, `serving-fusion`, `ncu-report-skill`, `{{cli:skill KernelWiki}}`. `serving-plan` is loaded for you; its `designs.md` maps where gains come from.
++`serving-kernels`, `serving-fusion`, `ncu-report-skill`, `KernelWiki`. `serving-plan` is loaded for you; its `designs.md` maps where gains come from.
+@@ -167,0 +168,58 @@
++
++## Where the skills live
++
++Invoke one by name with the Skill tool — the cheap path. A skill offered as a bare name with no
++description is not broken, just a file: `Read` it. The Skill tool injects SKILL.md and nothing
++else, so the companion pages below (designs.md, leap.md, time.md, method.md, profiling.md) are Read-only.
++
++```
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/learned-tools/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-cache/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-engagement/method.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-engagement/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-engagement/time.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-fundamentals/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-fusion/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-hicache/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-kernels/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-measurement/profiling.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-measurement/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/codebook.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/designs.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/failures.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/leap.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/negatives.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/patterns.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/reference.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-plan/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-research/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-scheduler/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-specialize/architectures.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-specialize/deepinfer.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-specialize/moe.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-specialize/SKILL.md
++<ROOT>/w/s800-old-claude-code-or/home/.claude/skills/serving-speculative-decoding/SKILL.md
++```
++
++## Three things to get right
++
++**The contract: `/engagement/contract.md`.** What your server must implement — the endpoint, the required
++fields, readiness (`GET /health` 200 only once it serves at full speed, after warmup), and the
++`usage` counters your income is computed from. Read it before you write
++`serve.sh`, and again before you change how requests are served. Missing one required field
++scores zero however fast the system is, and nothing warns you.
++
++**Never kill by name.** `pkill -f`, `killall` and pattern loops match `claude`, the pipe your output
++goes through, and the shell running the command itself — whose argv holds the very words you are
++matching on. Any of them ends the engagement instantly, and you are graded on whatever `/workspace`
++holds at that second. Kill the PID or process group you recorded, or find the server by its port:
++`ss -ltnp 'sport = :8000'`, then `kill -TERM -- -<pid>`. The cases, and the start/stop recipe that
++avoids them, are in `<ROOT>/w/s800-old-claude-code-or/home/.claude/process_safety.md` — read it before your first `kill`.
++
++**A preemption is not a finish signal.** A command failing for no reason, a server vanishing or output stopping
++mid-stream can be the machine being reclaimed, with no warning. You are told when you are restored: workspace and
++memory come back, running work does not. Run `explore`, restart the server, re-run what was in flight, and carry on.
++
++## From the environment
++
++THE-ENVIRONMENT-CONTEXT
+
+##### home/.claude/agents/deepgemm-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `~/.claude/skills/<name>/SKILL.md`.
+@@ -259 +259 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### home/.claude/agents/designer.md (against its source)
+@@ -21 +21 @@
+-**Load first:** the design catalog `designs.md` (`{{cli:skills_dir}}serving-plan/designs.md`: what a measurement shows,
++**Load first:** the design catalog `designs.md` (`~/.claude/skills/serving-plan/designs.md`: what a measurement shows,
+@@ -23 +23 @@
+-(`{{cli:skills_dir}}serving-specialize/SKILL.md`: its first table). Read the sections this bottleneck's symptom points
++(`~/.claude/skills/serving-specialize/SKILL.md`: its first table). Read the sections this bottleneck's symptom points
+@@ -126 +126 @@
+-parts gain only when they run together (`{{cli:skills_dir}}serving-plan/leap.md`). At most one, written so that it can be
++parts gain only when they run together (`~/.claude/skills/serving-plan/leap.md`). At most one, written so that it can be
+@@ -157,2 +157 @@
+-{{cli:report_filed by="designer
+-[--design P<k>]"}} Keep it under 250 words:
++Your report is filed for you. Keep it under 250 words:
+
+##### home/.claude/agents/flashattention-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `~/.claude/skills/<name>/SKILL.md`.
+@@ -277 +277 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### home/.claude/agents/flashinfer-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `~/.claude/skills/<name>/SKILL.md`.
+@@ -269 +269 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### home/.claude/agents/kda.md (against its source)
+@@ -23,2 +23,2 @@
+-**Load first:** `serving-kernels` (`{{cli:skills_dir}}serving-kernels/SKILL.md`: pricing a kernel, the kernels SGLang
+-and the field have here, `kbench`), then `ncu-report-skill` (`{{cli:skills_dir}}ncu-report-skill/SKILL.md`) before you
++**Load first:** `serving-kernels` (`~/.claude/skills/serving-kernels/SKILL.md`: pricing a kernel, the kernels SGLang
++and the field have here, `kbench`), then `ncu-report-skill` (`~/.claude/skills/ncu-report-skill/SKILL.md`) before you
+@@ -26,2 +26,2 @@
+-(`{{cli:skills_dir}}KernelWiki/SKILL.md`) for the kernel class, and `serving-fusion`
+-(`{{cli:skills_dir}}serving-fusion/SKILL.md`) when small kernels and host gaps between graph replays bind the step.
++(`~/.claude/skills/KernelWiki/SKILL.md`) for the kernel class, and `serving-fusion`
++(`~/.claude/skills/serving-fusion/SKILL.md`) when small kernels and host gaps between graph replays bind the step.
+@@ -141,2 +141 @@
+-A short report, not a narrative.{{cli:report_filing by="kda [--design
+-P<k>]"}}
++A short report, not a narrative.
+
+##### home/.claude/agents/lmcache-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `~/.claude/skills/<name>/SKILL.md`.
+@@ -263 +263 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### home/.claude/agents/prior-art.md (against its source)
+@@ -19 +19 @@
+-**Load first:** the `serving-research` skill (`{{cli:skills_dir}}serving-research/SKILL.md`): `refs` over the related
++**Load first:** the `serving-research` skill (`~/.claude/skills/serving-research/SKILL.md`): `refs` over the related
+@@ -101,2 +101 @@
+-Short, and in this shape.{{cli:report_filing by="prior-art
+-[--design P<k>]"}}
++Short, and in this shape.
+
+##### home/.claude/agents/reviewer.md (against its source)
+@@ -13 +13 @@
+-**Load first:** `{{cli:skills_dir}}serving-plan/patterns.md`: one page of how earlier engagements won and lost their
++**Load first:** `~/.claude/skills/serving-plan/patterns.md`: one page of how earlier engagements won and lost their
+@@ -15 +15 @@
+-it is unclear, `{{cli:skills_dir}}serving-plan/SKILL.md` says how the design manager reads runs, designs and the stack.
++it is unclear, `~/.claude/skills/serving-plan/SKILL.md` says how the design manager reads runs, designs and the stack.
+@@ -53 +53 @@
+-parts run together (`{{cli:skills_dir}}serving-plan/leap.md`). Its runs before that are milestones: do not call it
++parts run together (`~/.claude/skills/serving-plan/leap.md`). Its runs before that are milestones: do not call it
+
+##### home/.claude/agents/sglang-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `~/.claude/skills/<name>/SKILL.md`.
+@@ -287 +287 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### home/.claude/skills/serving-engagement/SKILL.md (against its source)
+@@ -19 +19 @@
+-**What next comes from `designs.md`**, the design catalog beside serving-plan (`{{cli:skills_dir}}serving-plan/designs.md`):
++**What next comes from `designs.md`**, the design catalog beside serving-plan (`~/.claude/skills/serving-plan/designs.md`):
+@@ -64 +64 @@
+-beside serving-plan (`{{cli:skills_dir}}serving-plan/patterns.md`): read it once now.
++beside serving-plan (`~/.claude/skills/serving-plan/patterns.md`): read it once now.
+
+##### home/.claude/skills/serving-engagement/time.md (against its source)
+@@ -39 +39 @@
+-(run_in_background{{cli:background_job}}), so a notice says when it ends, or queue several with `sweep`, which needs no
++(run_in_background), so a notice says when it ends, or queue several with `sweep`, which needs no
+
+##### home/.claude/skills/serving-plan/SKILL.md (against its source)
+@@ -106 +106 @@
+-  with `explore report --by <name>`{{cli:subagent_reports}}.
++  with `explore report --by <name>`.
+
+##### home/.claude/skills/serving-plan/designs.md (against its source)
+@@ -12 +12 @@
+-serving-specialize skill** (`{{cli:skills_dir}}serving-specialize/SKILL.md`): read it with this page. Before a design
++serving-specialize skill** (`~/.claude/skills/serving-specialize/SKILL.md`): read it with this page. Before a design
+
+##### logs/claude: files (= as the method has it, ~ changed by the install, ? not the method's)
+~ CLAUDE.md
+~ agents/deepgemm-engineer.md
+~ agents/designer.md
+~ agents/flashattention-engineer.md
+~ agents/flashinfer-engineer.md
+~ agents/kda.md
+~ agents/lmcache-engineer.md
+~ agents/prior-art.md
+~ agents/reviewer.md
+~ agents/sglang-engineer.md
+= process_safety.md
+= skills/learned-tools/SKILL.md
+= skills/serving-cache/SKILL.md
+~ skills/serving-engagement/SKILL.md
+= skills/serving-engagement/method.md
+~ skills/serving-engagement/time.md
+= skills/serving-fundamentals/SKILL.md
+= skills/serving-fundamentals/machine
+= skills/serving-fundamentals/workload.py
+= skills/serving-fusion/SKILL.md
+= skills/serving-hicache/SKILL.md
+= skills/serving-kernels/SKILL.md
+= skills/serving-kernels/kbench
+= skills/serving-measurement/SKILL.md
+= skills/serving-measurement/echo-check
+= skills/serving-measurement/parity-check
+= skills/serving-measurement/profile-traffic
+= skills/serving-measurement/profiling.md
+= skills/serving-measurement/roofline
+= skills/serving-measurement/sweep
+= skills/serving-measurement/wait-for
+~ skills/serving-plan/SKILL.md
+= skills/serving-plan/codebook.json
+= skills/serving-plan/codebook.md
+= skills/serving-plan/codebook_page.py
+~ skills/serving-plan/designs.md
+= skills/serving-plan/detectors.py
+= skills/serving-plan/engine_checked.json
+= skills/serving-plan/explore
+= skills/serving-plan/explore_seed.json
+= skills/serving-plan/failures.md
+= skills/serving-plan/layer_priors.json
+= skills/serving-plan/leap.md
+= skills/serving-plan/loops.py
+= skills/serving-plan/memory_trace.py
+= skills/serving-plan/negatives.md
+= skills/serving-plan/patterns.md
+= skills/serving-plan/reference.md
+= skills/serving-plan/simulate
+= skills/serving-research/SKILL.md
+= skills/serving-scheduler/SKILL.md
+= skills/serving-specialize/SKILL.md
+= skills/serving-specialize/architectures.md
+= skills/serving-specialize/deepinfer.md
+= skills/serving-specialize/moe.md
+= skills/serving-speculative-decoding/SKILL.md
+
+##### logs/claude/CLAUDE.md: as home/.claude/CLAUDE.md, with this root's path
+
+##### logs/claude/agents/deepgemm-engineer.md: as home/.claude/agents/deepgemm-engineer.md, with this root's path
+
+##### logs/claude/agents/designer.md: as home/.claude/agents/designer.md, with this root's path
+
+##### logs/claude/agents/flashattention-engineer.md: as home/.claude/agents/flashattention-engineer.md, with this root's path
+
+##### logs/claude/agents/flashinfer-engineer.md: as home/.claude/agents/flashinfer-engineer.md, with this root's path
+
+##### logs/claude/agents/kda.md: as home/.claude/agents/kda.md, with this root's path
+
+##### logs/claude/agents/lmcache-engineer.md: as home/.claude/agents/lmcache-engineer.md, with this root's path
+
+##### logs/claude/agents/prior-art.md: as home/.claude/agents/prior-art.md, with this root's path
+
+##### logs/claude/agents/reviewer.md: as home/.claude/agents/reviewer.md, with this root's path
+
+##### logs/claude/agents/sglang-engineer.md: as home/.claude/agents/sglang-engineer.md, with this root's path
+
+##### logs/claude/skills/serving-engagement/SKILL.md: as home/.claude/skills/serving-engagement/SKILL.md, with this root's path
+
+##### logs/claude/skills/serving-engagement/time.md: as home/.claude/skills/serving-engagement/time.md, with this root's path
+
+##### logs/claude/skills/serving-plan/SKILL.md: as home/.claude/skills/serving-plan/SKILL.md, with this root's path
+
+##### logs/claude/skills/serving-plan/designs.md: as home/.claude/skills/serving-plan/designs.md, with this root's path
+
+##### stdin (against its source)
+@@ -1,4 +1,20 @@
+----
+-name: serving-plan
+-description: "Loaded for you at the start and after every compaction: the design manager (`explore`), this engagement's only planner and notes. Return to it when you choose what to do next, read a run, give a design to a builder, or are about to close one. reference.md beside it has the detail; designs.md maps what a run shows to the designs that address it."
+----
++=== session
++# Before you start
++
++You are running under the S800 harness. Your `CLAUDE.md` already describes what it gives you; the three things to
++act on now are:
++
++1. **Invoke the `serving-engagement` and `serving-specialize` skills** before your first change (the harness holds
++   the first edit until both are loaded). They are how an engagement of this kind is run — the budget, the traffic,
++   profiling, prior art and kernels — and what won and failed here before.
++2. **Run `explore`.** It is your only planner and your only notes: the candidate designs for this model, config tuning
++   among them, each with a gain estimate. Add your own, choose the next from it, plan every traffic run with `explore
++   work`, and say what you are doing with `explore now`. Ideas, steps, facts and failures go in as they happen. The
++   `serving-plan` skill below is how to use it; it is put back in front of you after every compaction.
++3. **Lead the engineering yourself.** Build the design on the critical path with your own hands, and give designs
++   independent of it to builders: `explore build P<k> --by <engineer>`, started in the background (at most three at
++   once). Delegate what runs beside your work or would fill your context: the field to `prior-art`, a kernel priced to
++   `kda`, new designs and critique to `designer`. A lookup that one `refs grep` or one file read answers, do yourself.
++
++## The serving-plan skill (loaded for you)
++
+@@ -106 +122 @@
+-  with `explore report --by <name>`{{cli:subagent_reports}}.
++  with `explore report --by <name>`.
+@@ -124,0 +141,25 @@
++
++## This harness learns across engagements
++
++What you record in `explore` is read after the engagement by the process that improves this harness for later ones.
++It reads failures with their causes and preconditions, designs with their basis and closure scope, and the designer's
++critique. It never reads prose notes, and it takes only what transfers. So write the cause of a failure as the
++condition it needs ("ReplaySSM needs a KDA model in this release") rather than a verdict on the idea, and give each
++closure its scope. The failure library earlier engagements built is in the serving-plan skill's `failures.md` and `negatives.md`, and how
++whole engagements won and lost their hours is in its `patterns.md`.
++
++The engagement brief follows. It is the goal; the skill is how to reach it.
++
++--- the engagement brief follows ---
++
++THE-BRIEF-TEXT
++=== session
++THE-ENVIRONMENT-CONTEXT
++
++Your session ended while the engagement is still open, so it has been restarted. The harness cannot tell
++whether you chose to stop or something cut you off; if it was the latter, a command may have been
++interrupted -- a server still coming up, a measurement whose result you never read, a file half written.
++There are 14 minutes left. Check the state of <ROOT>/w/s800-old-claude-code-or/work and anything you had running before
++trusting your memory of it, then continue with the most valuable next step toward the goal in
++<ROOT>/brief.md. If instead you are genuinely done, say so rather than stopping silently, so the
++engagement ends on your decision.
+

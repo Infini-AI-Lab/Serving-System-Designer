@@ -1,0 +1,10 @@
+# The engine (SGLang's image and version) is components/engine.toml's, the one pin every task shares.
+# Four H200 NVLs on the maintainers' host, run through the local backend (backends/local_docker.py). Same
+# machine as local-h200-nvl; this box is a 4-GPU slice of it, so two such tasks can run at once on the host.
+environment = "local"
+gpu_type = "H200 NVL"                     # word-matched against nvidia-smi's "NVIDIA H200 NVL"
+gpu_desc = "4 × NVIDIA H200 NVL (141 GB each)"
+gpus = 4
+cpus = 40
+memory_mb = 393216
+reference_args = ""

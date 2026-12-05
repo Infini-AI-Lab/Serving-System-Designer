@@ -1,0 +1,1554 @@
+#!/usr/bin/env python3
+"""Real ceilings, read from this GPU's own counters. A resource is a ceiling only when it measures at one.
+
+    roofline                        what can be measured here, and this machine's ceilings
+    roofline run [M7]               one traffic run against those ceilings: cache, memory, IO, compute, communication
+                                    and the serving trace, ending in what binds and what does not
+    roofline step trace.json.gz     one profiler trace: where a step goes, kernel by kernel, against the launch floor
+                                    (steps from SGLang's step[...] spans, by kind and batch; kernels by the registry)
+    roofline kernel -- CMD ...      one kernel in isolation, with the server stopped, read from the same counters
+    roofline kernel --ncu NAME -- CMD ...      the same, plus ncu's report on the kernels matching NAME
+    roofline machine                measure this machine's ceilings again (about two minutes, server stopped)
+
+Do not reason from `nvidia-smi` utilization. It says a kernel or a copy was running at all: it reads 100% during a pure
+PCIe copy with every SM idle. Memory bandwidth, compute and link traffic are counted here, once a second for the whole
+engagement, by a sampler the harness starts. Every traffic run is reported against them when it lands.
+
+A roofline is a limit on this design at this batch and shape, not a limit on the system. Saying "ceiling" needs a
+resource measured at it, and even then the next question is what would change the design so it needs less.
+"""
+import argparse
+import bisect
+import collections
+import contextlib
+import functools
+import gzip
+import heapq
+import importlib.machinery
+import importlib.util
+import json
+import shutil
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from array import array
+from pathlib import Path
+
+WORKDIR = Path(os.environ.get("TASK_WORKDIR", "/workspace"))
+SCRATCH = Path(os.environ.get("SE_SCRATCH", "/tmp"))
+STORE = WORKDIR / "explore" / "roofline"
+MACHINE = STORE / "machine.json"
+COUNTERS = SCRATCH / "roofline" / "counters.jsonl"
+
+# NVML's GPM metric ids: hardware counters, which need no privilege in a container. Percentages are of the theoretical
+# maximum. PCIe and NVLink are MiB/s.
+GPM = {"gr": 1, "sm": 2, "occ": 3, "int": 4, "tensor": 5, "dfma": 6, "hmma": 7, "dmma": 8, "dram": 10, "fp64": 11,
+       "fp32": 12, "fp16": 13, "pcie_tx": 20, "pcie_rx": 21, "nvl_rx": 60, "nvl_tx": 61}
+BINDING = 0.90              # the share of a measured ceiling at which a resource counts as binding
+SIM_BLOCKS = 16             # the cache model works in 16 of the traffic's 64-token blocks: 1,024 tokens
+GIB = 1 << 30
+
+
+def load_explore():
+    """The design manager's file and server-finding code, so the two tools cannot disagree about either."""
+    here = Path(__file__).resolve().parent
+    path = next((p for p in (here.parent / "serving-plan" / "explore", here / "explore") if p.is_file()),
+                Path(shutil.which("explore") or here.parent / "serving-plan" / "explore"))
+    spec = importlib.util.spec_from_loader("explore_tool", importlib.machinery.SourceFileLoader("explore_tool", str(path)))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def mean(values):
+    values = list(values)
+    return sum(values) / len(values) if values else 0.0
+
+
+def percentile(values, p):
+    values = sorted(values)
+    if not values:
+        return 0.0
+    k = (len(values) - 1) * p / 100
+    lo, hi = math.floor(k), math.ceil(k)
+    return values[lo] + (values[hi] - values[lo]) * (k - lo)
+
+
+# ------------------------------------------------------------------ the counters
+
+class Gpus:
+    """NVML's GPM counters over a window. A device or metric it does not offer simply reports nothing."""
+
+    def __init__(self):
+        import pynvml
+        self.nv = pynvml
+        pynvml.nvmlInit()
+        self.handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in range(pynvml.nvmlDeviceGetCount())]
+        self.samples = [(pynvml.nvmlGpmSampleAlloc(), pynvml.nvmlGpmSampleAlloc()) for _ in self.handles]
+
+    def begin(self):
+        for handle, (a, _) in zip(self.handles, self.samples):
+            with contextlib.suppress(self.nv.NVMLError):
+                self.nv.nvmlGpmSampleGet(handle, a)
+
+    def end(self):
+        out = []
+        for handle, (a, b) in zip(self.handles, self.samples):
+            row = {}
+            try:
+                self.nv.nvmlGpmSampleGet(handle, b)
+                got = self.nv.c_nvmlGpmMetricsGet_t()
+                got.version, got.sample1, got.sample2 = self.nv.NVML_GPM_METRICS_GET_VERSION, a, b
+                got.numMetrics = len(GPM)
+                for i, metric in enumerate(GPM.values()):
+                    got.metrics[i].metricId = metric
+                self.nv.nvmlGpmMetricsGet(got)
+                for i, name in enumerate(GPM):
+                    if not got.metrics[i].nvmlReturn:
+                        row[name] = round(got.metrics[i].value, 2)
+            except self.nv.NVMLError:
+                pass
+            with contextlib.suppress(self.nv.NVMLError):
+                row["util"] = self.nv.nvmlDeviceGetUtilizationRates(handle).gpu
+                row["mem_mib"] = self.nv.nvmlDeviceGetMemoryInfo(handle).used >> 20
+                row["sm_mhz"] = self.nv.nvmlDeviceGetClockInfo(handle, self.nv.NVML_CLOCK_SM)
+                row["watts"] = round(self.nv.nvmlDeviceGetPowerUsage(handle) / 1000)
+                row["throttle"] = self.nv.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
+            out.append(row)
+        return out
+
+
+class Window:
+    """Counters across a block of code, so a timed load can be read against what the GPU says it did."""
+
+    def __init__(self, gpus):
+        self.gpus, self.row = gpus, {}
+
+    def __enter__(self):
+        self.gpus.begin()
+        return self
+
+    def __exit__(self, *_):
+        self.row = self.gpus.end()[0]
+
+
+def process_tree(root):
+    """{pid: comm} of `root` and everything under it: SGLang's scheduler is a child of the process that listens."""
+    parents, names = {}, {}
+    for proc in Path("/proc").iterdir():
+        if proc.name.isdigit():
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                text = (proc / "stat").read_text()
+                names[int(proc.name)] = text[text.index("(") + 1:text.rindex(")")]
+                parents[int(proc.name)] = int(text[text.rindex(")") + 2:].split()[1])
+    kept, frontier = {root}, [root]
+    children = collections.defaultdict(list)
+    for pid, parent in parents.items():
+        children[parent].append(pid)
+    while frontier:
+        for pid in children[frontier.pop()]:
+            kept.add(pid)
+            frontier.append(pid)
+    return {pid: names.get(pid, "?") for pid in kept}
+
+
+def thread_times(pids):
+    """{(pid, tid): (name, cpu seconds)}: the thread that spins is the one that sets the pace."""
+    hz, out = os.sysconf("SC_CLK_TCK"), {}
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                with contextlib.suppress(OSError, ValueError, IndexError):
+                    text = (task / "stat").read_text()
+                    fields = text[text.rindex(")") + 2:].split()
+                    out[(pid, int(task.name))] = (text[text.index("(") + 1:text.rindex(")")],
+                                                  (int(fields[11]) + int(fields[12])) / hz)
+    return out
+
+
+def log_path(pid):
+    for fd in (1, 2):
+        with contextlib.suppress(OSError):
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            if os.path.isfile(target):
+                return target
+    return "/tmp/server.log" if os.path.isfile("/tmp/server.log") else None
+
+
+def parse_line(line):
+    """One engine log line as numbers, or None. By field name, so an engine that adds a field does not break this.
+    `cuda graph: True|False` becomes cuda_graph 1/0; a retraction warning becomes a row of kind "r". A line a data-parallel
+    replica wrote (SGLang prefixes it `[time DP<k> TP<k>]`) keeps its replica as `dp`, so a reader can group the rows by
+    rank; a line without the tag has no `dp`."""
+    if "#retracted_reqs:" in line:
+        row = {"k": "r"}
+        for name, value in re.findall(r"#(retracted_reqs|new_tokens_gained|mamba_num_gained): (\d+)", line):
+            row[name] = float(value)
+        return with_rank(row, line.split("#retracted_reqs:", 1)[0])
+    kind = "d" if "Decode batch" in line else "p" if "Prefill batch" in line else None
+    if not kind:
+        return None
+    row, parts = {"k": kind}, line.split(" batch,", 1)
+    if len(parts) < 2:
+        return None
+    for name, value in re.findall(r"#?([a-z][a-z -]*?)(?: \(token/s\))?: ([\d.]+)", parts[1]):
+        with contextlib.suppress(ValueError):
+            row[name.strip().replace(" ", "_").replace("-", "_")] = float(value)
+    graph = re.search(r"\b(?:cuda|cpu|npu|musa) graph: (True|False)\b", parts[1])
+    if graph:
+        row["cuda_graph"] = 1.0 if graph.group(1) == "True" else 0.0
+    return with_rank(row, parts[0])
+
+
+def with_rank(row, prefix):
+    """The row with its data-parallel rank from the line's prefix (`DP<k>`), when the line has one."""
+    rank = re.search(r"\bDP(\d+)\b", prefix)
+    if rank:
+        row["dp"] = int(rank.group(1))
+    return row
+
+
+class LogTail:
+    """The engine's log as it is written. An agent reuses /tmp/server.log for every server, so reading it afterwards
+    would find only the last one.
+
+    Pools: the engine prints one "KV Cache is allocated ... #tokens" line per model, the target's first and then, with
+    speculative decoding, the draft model's. The first one after a server start (its `server_args=` line) is the
+    target's pool, which is what prefix caching works in; any later one is the draft's. An SWA model's "SWA KV Cache"
+    line is its sliding-window pool and is not the prefix-cache pool either."""
+
+    def __init__(self):
+        self.path, self.pos, self.partial = None, 0, ""
+        self.reset()
+
+    def reset(self):
+        self.kv_tokens, self.draft_kv_tokens, self.state_slots = 0, 0, 0
+        self.kv_lines = 0
+        self.seen_kv_sigs = set()
+
+    def take(self, line):
+        """One line: the pool sizes it states, or its row (None if it is neither)."""
+        if "server_args=" in line:
+            self.reset()
+            return None
+        prefix = line.split("]", 1)[0] if "]" in line else ""
+        nonzero_rank = bool(re.search(r"\b(?:DP|TP)([1-9]\d*)\b", prefix))
+        found = re.search(r"(\w+ )?KV Cache is allocated.*#tokens: (\d+)", line)
+        if found and (found.group(1) or "").strip() != "SWA":
+            if nonzero_rank:
+                return None
+            sig = re.sub(r"^\[[^\]]*\]\s*", "", line).strip()
+            if sig in self.seen_kv_sigs:
+                return None
+            self.seen_kv_sigs.add(sig)
+            if self.kv_lines == 0:
+                self.kv_tokens = int(found.group(2))
+            else:
+                self.draft_kv_tokens = int(found.group(2))
+            self.kv_lines += 1
+            return None
+        found = re.search(r"Mamba Cache is allocated\. max_mamba_cache_size: (\d+)", line)
+        if found:
+            if not nonzero_rank and not self.state_slots:   # rank 0 target's; a draft model with state would print a second
+                self.state_slots = int(found.group(1))
+            return None
+        return parse_line(line)
+
+    def scan(self, text):
+        return [row for row in (self.take(line) for line in text.split("\n")) if row]
+
+    def read(self, pid):
+        path = log_path(pid)
+        if path != self.path:
+            self.path, self.pos, self.partial = path, 0, ""
+            self.reset()
+        if not path:
+            return []
+        rows = []
+        with contextlib.suppress(OSError):
+            if os.path.getsize(path) < self.pos:        # rewritten: a new server
+                self.pos = 0
+                self.reset()
+            with open(path, errors="replace") as f:
+                f.seek(self.pos)
+                text = self.partial + f.read(4 << 20)
+                self.pos = f.tell()
+            lines = text.split("\n")
+            self.partial = lines.pop()
+            rows = self.scan("\n".join(lines))
+        return rows
+
+
+def cmd_sample(args):
+    """One line a second until the harness stops. A second of GPM takes well under a millisecond of CPU."""
+    explore = load_explore()
+    try:
+        gpus = Gpus()
+    except Exception as e:          # no NVML here: the agent still has everything else
+        print(f"no GPU counters here: {e}", file=sys.stderr)
+        return
+    COUNTERS.parent.mkdir(parents=True, exist_ok=True)
+    # Track the explicit parent PID passed by the caller rather than os.getppid(): if the parent exits during
+    # startup, os.getppid() is already reparented to PID 1 (init) and the sampler would never self-terminate.
+    parent, tail, last, pids, tree_at = args.parent or os.getppid(), LogTail(), {}, {}, 0.0
+    with open(COUNTERS, "a") as out:
+        gpus.begin()
+        began = time.time()
+        # It also ends when its file was deleted (a test's directory removed): nothing can read what it would write.
+        while args.forever or (parent > 1 and os.getppid() == parent and os.fstat(out.fileno()).st_nlink > 0):
+            time.sleep(args.every)
+            try:
+                now = time.time()
+                row = {"t": round(now, 2), "gpu": gpus.end()}
+                gpus.begin()
+                pid = explore.server_pid()
+                if pid:
+                    if now - tree_at > 10 or pid not in pids:      # the scheduler appears minutes after the server starts
+                        pids, tree_at = process_tree(pid), now
+                    times = thread_times(pids)
+                    span = max(1e-3, now - began)
+                    busy = sorted(((times[k][1] - last[k][1]) / span, times[k][0]) for k in times if k in last)
+                    last = times
+                    if busy:
+                        row["cpu"] = {"total": round(sum(x[0] for x in busy), 2), "top": round(busy[-1][0], 3),
+                                      "thread": busy[-1][1]}
+                    rows = tail.read(pid)
+                    if rows:
+                        row["log"] = rows
+                    if tail.kv_tokens:
+                        row["kv_tokens"] = tail.kv_tokens
+                    if tail.draft_kv_tokens:
+                        row["draft_kv_tokens"] = tail.draft_kv_tokens
+                    if tail.state_slots:
+                        row["state_slots"] = tail.state_slots
+                began = now
+                out.write(json.dumps(row, separators=(",", ":")) + "\n")
+                out.flush()
+            except Exception as e:      # a counter that fails once must not end twelve hours of them
+                print(f"roofline sample: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                with contextlib.suppress(Exception):
+                    gpus.begin()
+                began = time.time()
+
+
+def counters_between(start, end, path=COUNTERS):
+    rows = []
+    with contextlib.suppress(OSError):
+        opener = gzip.open if str(path).endswith(".gz") else open
+        with opener(path, "rt", errors="replace") as f:
+            for line in f:
+                with contextlib.suppress(ValueError, KeyError):
+                    row = json.loads(line)
+                    if start <= row["t"] <= end:
+                        rows.append(row)
+    return rows
+
+
+# ------------------------------------------------------------------ this machine's ceilings
+
+def timed(fn, bytes_per_call, seconds=1.5, gpus=None):
+    """A sustained rate, and the counters over exactly that loop: a warm-up inside the window would dilute them, and
+    every number here is calibrated from them."""
+    import torch
+    fn()
+    torch.cuda.synchronize()
+    row = {}
+    window = Window(gpus) if gpus else contextlib.nullcontext()
+    with window:
+        calls, began = 0, time.perf_counter()
+        while time.perf_counter() - began < seconds:
+            fn()
+            torch.cuda.synchronize()
+            calls += 1
+        rate = calls * bytes_per_call / (time.perf_counter() - began) / 1e9
+    if gpus:
+        row = window.row
+    return rate, row
+
+
+def load_with_counters(gpus, fn, amount):
+    return timed(fn, amount, gpus=gpus)
+
+
+def topology():
+    """{(i, j): link} from `nvidia-smi topo -m`: NV<n> (NVLink, n links), PIX/PXB (through PCIe switches), PHB (through the
+    host bridge), NODE (across host bridges in one NUMA node), SYS (across NUMA nodes). Empty when it cannot be read."""
+    try:
+        out = subprocess.run(["nvidia-smi", "topo", "-m"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    rows = [re.sub(r"\x1b\[[0-9;]*m", "", line).split() for line in out.splitlines()]
+    # the header row starts with the column names (GPU0 GPU1 ...); GPU0's own row has an X on the diagonal
+    header = next((r for r in rows if r[:1] == ["GPU0"] and "X" not in r), [])
+    columns = [c for c in header if re.fullmatch(r"GPU\d+", c)]
+    links = {}
+    for r in rows:
+        if r and re.fullmatch(r"GPU\d+", r[0]) and len(r) > len(columns):
+            for k, c in enumerate(columns):
+                links[(int(r[0][3:]), int(c[3:]))] = r[1 + k]
+    return links
+
+
+def peer_links(gpus=None):
+    """GPU 0 to each other GPU: the link `nvidia-smi topo -m` names, whether the driver allows peer access, and a timed
+    copy each way. Tensor, expert and pipeline parallelism move activations over this path every step, and a replica
+    layout needs none of it, so it is the reading a layout is chosen on. None on a machine with one GPU."""
+    import torch
+    count = torch.cuda.device_count()
+    if count < 2:
+        return None
+    topo, out = topology(), {}
+    for j in range(1, count):
+        size = min(GIB, torch.cuda.mem_get_info(0)[0] // 4, torch.cuda.mem_get_info(j)[0] // 4)
+        src = torch.empty(size, dtype=torch.uint8, device="cuda:0")
+        dst = torch.empty(size, dtype=torch.uint8, device=f"cuda:{j}")
+
+        def there():
+            dst.copy_(src)
+            torch.cuda.synchronize(j)
+
+        def back():
+            src.copy_(dst)
+            torch.cuda.synchronize(j)
+        to, row = timed(there, size, 1.0, gpus)
+        fro, _ = timed(back, size, 1.0)
+        out[f"0-{j}"] = {"link": topo.get((0, j)), "peer_access": torch.cuda.can_device_access_peer(0, j),
+                         "copy_0_to_gbs": round(to, 1), "copy_to_0_gbs": round(fro, 1),
+                         "counter_nvlink_tx_gbs": round(row.get("nvl_tx", 0) * 1.048576e-3, 1) if row.get("nvl_tx") else None}
+        del src, dst
+        torch.cuda.empty_cache()
+    return out
+
+
+def measure_machine():
+    """Everything a design is limited by, timed on this GPU. Each rate is measured beside the counters that should
+    account for it, so a counter that disagrees with a stopwatch is visible rather than believed."""
+    import torch
+    gpus = Gpus()
+    free = torch.cuda.mem_get_info()[0]
+    n = min(8 * GIB, free // 5)
+    out = {"measured": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "device": torch.cuda.get_device_name(0),
+           "sm_max_mhz": gpus.nv.nvmlDeviceGetMaxClockInfo(gpus.handles[0], gpus.nv.NVML_CLOCK_SM)}
+    a = torch.empty(n // 4, dtype=torch.float32, device="cuda").fill_(1.0)
+    b = torch.empty_like(a)
+    copy_rate, copy_row = load_with_counters(gpus, lambda: b.copy_(a), 2 * n)
+    read_rate, read_row = load_with_counters(gpus, lambda: a.sum(), n)
+    write_rate, _ = load_with_counters(gpus, lambda: b.fill_(2.0), n)
+    per_percent = [r / row["dram"] for r, row in ((copy_rate, copy_row), (read_rate, read_row)) if row.get("dram")]
+    out["hbm"] = {"read_gbs": round(read_rate), "write_gbs": round(write_rate), "copy_gbs": round(copy_rate),
+                  "dram_gbs_at_100pct": round(mean(per_percent) * 100) if per_percent else None,
+                  "dram_pct_at_read": read_row.get("dram"), "sm_pct_at_read": read_row.get("sm"),
+                  "occupancy_pct_at_read": read_row.get("occ")}
+    # One kernel per size: below some size the launch and the wait cost more than the bytes, which is what a step of
+    # many small kernels pays. This is not a cache measurement.
+    tiers = {}
+    for mib in (16, 64, 256, 1024):
+        small = a[:mib * (1 << 20) // 4]
+        tiers[f"{mib}MiB"] = round(timed(lambda s=small: s.sum(), mib * (1 << 20), 0.5)[0])
+    out["read_by_kernel_size_gbs"] = tiers
+    del a, b
+    torch.cuda.empty_cache()
+
+    # Launch and round trip: what a step of a thousand small kernels pays before any of them does work.
+    t = torch.zeros(1, device="cuda")
+    began, launches = time.perf_counter(), 20000
+    for _ in range(launches):
+        t.add_(1.0)
+    torch.cuda.synchronize()
+    launch_us = (time.perf_counter() - began) / launches * 1e6
+    began, trips = time.perf_counter(), 2000
+    for _ in range(trips):
+        t.add_(1.0).item()
+    trip_us = (time.perf_counter() - began) / trips * 1e6
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(200):
+            t.add_(1.0)
+    began, replays = time.perf_counter(), 500
+    for _ in range(replays):
+        graph.replay()
+    torch.cuda.synchronize()
+    out["launch"] = {"eager_us": round(launch_us, 2), "graph_node_us": round((time.perf_counter() - began) / replays / 200 * 1e6, 2),
+                     "cpu_gpu_round_trip_us": round(trip_us, 1)}
+    del graph
+
+    # Compute at this GPU's own rate, on the shapes a server multiplies, in the dtypes the checkpoint uses.
+    compute = {}
+    for label, dtype, shape in (("bf16_4096", torch.bfloat16, (4096, 4096, 4096)), ("bf16_tall", torch.bfloat16, (64, 2048, 2048)),
+                                ("fp32_4096", torch.float32, (4096, 4096, 4096))):
+        m, k, c = shape
+        x, y = (torch.rand((m, k), device="cuda", dtype=torch.float32).to(dtype),
+                torch.rand((k, c), device="cuda", dtype=torch.float32).to(dtype))
+        rate, row = load_with_counters(gpus, lambda: x @ y, 2 * m * k * c)
+        compute[label] = {"tflops": round(rate / 1e3, 1), "sm_pct": row.get("sm"), "tensor_pct": row.get("tensor")}
+        del x, y
+    out["compute"] = compute
+    torch.cuda.empty_cache()
+
+    # The links: pinned host memory both ways, which is the path a host tier uses.
+    size = min(4 * GIB, torch.cuda.mem_get_info()[0] // 3)
+    host, device = torch.empty(size, dtype=torch.uint8).pin_memory(), torch.empty(size, dtype=torch.uint8, device="cuda")
+    h2d, h2d_row = load_with_counters(gpus, lambda: device.copy_(host), size)
+    d2h, d2h_row = load_with_counters(gpus, lambda: host.copy_(device), size)
+    out["pcie"] = {"h2d_gbs": round(h2d, 1), "d2h_gbs": round(d2h, 1), "counter_rx_gbs_at_h2d": round(h2d_row.get("pcie_rx", 0) * 1.048576e-3, 1),
+                   "counter_tx_gbs_at_d2h": round(d2h_row.get("pcie_tx", 0) * 1.048576e-3, 1),
+                   "nvidia_smi_util_at_h2d": h2d_row.get("util"), "sm_pct_at_h2d": h2d_row.get("sm")}
+    del host, device
+    torch.cuda.empty_cache()
+    links = peer_links(gpus)
+    if links:
+        out["gpu_links"] = links
+
+    # Host memory and the checkpoint's disk: what a host tier and a cold start are made of.
+    block = torch.empty(2 * GIB, dtype=torch.uint8).fill_(0)     # touched first: this times memory, not page faults
+    other = torch.empty(2 * GIB, dtype=torch.uint8).fill_(1)
+    threads = {}
+    for count in (1, min(16, os.cpu_count() or 1)):
+        torch.set_num_threads(count)
+        began = time.perf_counter()
+        block.copy_(other)
+        threads[str(count)] = round(2 * GIB / (time.perf_counter() - began) / 1e9, 1)
+    out["host_memcpy_gbs_by_threads"] = threads
+    del block, other
+    files = sorted(Path(os.environ.get("MODEL_PATH") or "/models").rglob("*.safetensors"), key=lambda p: -p.stat().st_size)
+    if files:
+        fd, read, began = os.open(files[0], os.O_RDONLY), 0, time.perf_counter()
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        while read < 2 * GIB:
+            got = len(os.read(fd, 1 << 24))
+            if not got:
+                break
+            read += got
+        os.close(fd)
+        out["checkpoint_read_gbs"] = round(read / (time.perf_counter() - began) / 1e9, 2)
+    out.update(container_limits())
+    return out
+
+
+def container_limits():
+    """Read effective CPU quota and memory limit from cgroup settings rather than host-wide counters (`os.cpu_count()`,
+    `nproc`, `free`, `/proc/meminfo`), which report the full physical host rather than container limits."""
+    out = {"host_cpus": os.cpu_count(), "cpu_limit": None, "host_memory_limit_gb": None}
+    with contextlib.suppress(OSError, ValueError, ZeroDivisionError):
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            out["cpu_limit"] = round(int(quota) / int(period), 1)
+    with contextlib.suppress(OSError, ValueError):
+        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if limit != "max":
+            out["host_memory_limit_gb"] = round(int(limit) / 2**30)
+    return out
+
+
+def limits_line():
+    c = container_limits()
+    cpus = f"{c['cpu_limit']:g} CPUs" if c["cpu_limit"] else f"{c['host_cpus']} CPUs (no quota)"
+    mem = f"{c['host_memory_limit_gb']} GiB of host memory" if c["host_memory_limit_gb"] else "host memory not limited"
+    if not (c["cpu_limit"] or c["host_memory_limit_gb"]):
+        return f"Container  {cpus}, {mem}"
+    return (f"Container  {cpus}, {mem}: this sandbox's limits. A host cache tier, pinned buffers and the server's own"
+            f" memory all count against them; nproc, free and /proc/meminfo show the whole machine"
+            f" ({c['host_cpus']} CPUs), which this run does not get.")
+
+
+def machine_lines(m):
+    hbm, pcie, launch = m["hbm"], m["pcie"], m["launch"]
+    lines = [f"{m['device']}, measured {m['measured']}",
+             f"HBM        read {hbm['read_gbs']} GB/s, write {hbm['write_gbs']} GB/s, copy {hbm['copy_gbs']} GB/s "
+             f"({hbm['dram_pct_at_read']}% of the counter's maximum, which is {hbm['dram_gbs_at_100pct']} GB/s)",
+             "One kernel " + ", ".join(f"{k} {v} GB/s" for k, v in m["read_by_kernel_size_gbs"].items())
+             + " (small kernels pay for the launch, not the bytes)",
+             "Compute    " + ", ".join(f"{k} {v['tflops']} TFLOP/s" for k, v in m["compute"].items()),
+             f"PCIe       host to GPU {pcie['h2d_gbs']} GB/s, GPU to host {pcie['d2h_gbs']} GB/s",
+             *([("GPU links  " + "; ".join(
+                 f"GPU{pair.replace('-', ' to GPU')} {v['link'] or 'link ?'}, peer access {'on' if v['peer_access'] else 'off'}, "
+                 f"copy {v['copy_0_to_gbs']} GB/s there and {v['copy_to_0_gbs']} GB/s back"
+                 for pair, v in m["gpu_links"].items())
+                 + " (what tensor, expert and pipeline parallelism pay per step; replicas pay none)")] if m.get("gpu_links") else []),
+             f"Launch     {launch['eager_us']} us per eager kernel, {launch['graph_node_us']} us per graph node, "
+             f"{launch['cpu_gpu_round_trip_us']} us CPU to GPU and back",
+             "Host       memcpy " + ", ".join(f"{v} GB/s on {k} thread(s)" for k, v in m["host_memcpy_gbs_by_threads"].items())
+             + f", checkpoint read {m.get('checkpoint_read_gbs', '?')} GB/s",
+             limits_line(),
+             f"False ceiling, for the record: `nvidia-smi` read {pcie['nvidia_smi_util_at_h2d']}% during a pure PCIe copy, with "
+             f"SM activity at {pcie['sm_pct_at_h2d']}%."]
+    return lines
+
+
+def load_machine():
+    with contextlib.suppress(OSError, ValueError):
+        return json.loads(MACHINE.read_text())
+    return None
+
+
+RELEASE_WAIT_S = 60        # a held GPU's memory is back some seconds after the holder lets go
+
+
+def release_gpu_holder():
+    """Signal the sandbox GPU reservation holder (agents/_lib/gpu_holder.py) to release memory and wait until freed.
+    Returns True if the holder was active or released within RELEASE_WAIT_S so the caller knows driver memory reclaim
+    may still be settling; False if no holder was active."""
+    here = Path(__file__).resolve()
+    places = [Path("/opt/_lib/gpu_holder.py")] + ([here.parents[3] / "_lib" / "gpu_holder.py"] if len(here.parents) > 3 else [])
+    holder = next((p for p in places if p.is_file()), None)
+    if not holder:
+        return False
+    try:
+        state = json.loads((Path(os.environ.get("AGENT_LOGS", "/agent-logs")) / "gpu-holder.json").read_text())
+        holding = bool(state.get("holding")) or time.time() - float(state.get("t") or 0) < RELEASE_WAIT_S
+    except (OSError, ValueError, AttributeError, TypeError):
+        holding = False
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([sys.executable, str(holder), "--release", "--wait", "30"], capture_output=True, timeout=45)
+    return holding
+
+
+def gpu_used_bytes(pynvml):
+    return max(pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(i)).used for i in range(pynvml.nvmlDeviceGetCount()))
+
+
+def cmd_machine(args):
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        held = release_gpu_holder()
+        began, used = time.time(), gpu_used_bytes(pynvml)
+        while held and used > 2 * GIB and time.time() - began < RELEASE_WAIT_S:     # the released memory, coming back
+            time.sleep(2)
+            used = gpu_used_bytes(pynvml)
+        if used > 2 * GIB:
+            sys.exit(f"the GPU has {used / GIB:.0f} GiB in use: stop the server first, or this measures two things at once")
+        m = measure_machine()
+    except Exception as e:
+        sys.exit(f"could not measure this machine: {type(e).__name__}: {e}")
+    STORE.mkdir(parents=True, exist_ok=True)
+    MACHINE.write_text(json.dumps(m, indent=1))
+    print("\n".join(machine_lines(m)))
+
+
+# ------------------------------------------------------------------ the cache, against an ideal one
+
+def prompt_chunks(records, sessions):
+    """Each request's prompt as cache keys, built the way the traffic builds it (replay.py's request_block_keys): the
+    first `keep` blocks of its base, then `add` new ones. Every trajectory has its own content."""
+    memos, out = {}, []
+    for rec in records:
+        session, memo = sessions[rec["session"]], memos.setdefault(rec["position"], {})
+        chain, i = [], rec["request"]
+        while i is not None and i not in memo:
+            chain.append(i)
+            i = session["requests"][i]["base"]
+        for j in reversed(chain):
+            r = session["requests"][j]
+            prefix = memo[r["base"]][:r["keep"]] if r["base"] is not None else array("q")
+            memo[j] = prefix + array("q", (j * 100_000 + k for k in range(r["add"])))
+        out.append([(rec["position"], key) for key in memo[rec["request"]][::SIM_BLOCKS]])
+    return out
+
+
+def simulate(records, prompts, capacity, policy):
+    """Replay the run's own requests through a cache of `capacity` chunks and return the prefix hit rate.
+
+    A request only hits a prefix: the first missing chunk ends the match. A request in flight pins its whole context,
+    because attention reads it every step. `lru` evicts the least recently used leaf; `belady` evicts what is next
+    used furthest away, which needs the future, so nothing can beat it at this capacity. The gap between them is what
+    an eviction policy could win, and the gap above `belady` is what more capacity could win."""
+    events = []
+    for i, rec in enumerate(records):
+        events.append((rec["t_send"], 1, i))
+        events.append((rec["t_last"], 0, i))
+    events.sort()
+    uses = collections.defaultdict(list)
+    for i, chunks in enumerate(prompts):
+        for c in chunks:
+            uses[c].append(i)
+    cache, order, pins, heap, hits, total, overcommit = set(), collections.OrderedDict(), collections.Counter(), [], 0, 0, 0
+    depths = {}
+
+    def next_use(chunk, after):
+        found = uses[chunk]
+        at = bisect.bisect_right(found, after)
+        return found[at] if at < len(found) else 1 << 60
+
+    for _, sending, i in events:
+        chunks = prompts[i]
+        if not sending:
+            for c in chunks:
+                pins[c] -= 1
+                if policy == "belady" and not pins[c] and c in cache:
+                    heapq.heappush(heap, (-next_use(c, i), -depths[c], c))
+            continue
+        billed = not records[i].get("primer")       # primers fill the cache and are not counted, as in result.json
+        total += len(chunks) if billed else 0
+        for c in chunks:
+            if c not in cache:
+                break
+            hits += 1 if billed else 0
+        for depth, c in zip(range(len(chunks), 0, -1), reversed(chunks)):
+            pins[c] += 1
+            cache.add(c)
+            if policy == "lru":
+                order[c] = True
+                order.move_to_end(c)
+            elif policy == "belady":
+                # Among equally distant uses, the deepest goes first: losing a chunk costs everything after it in the
+                # prefix, so evicting the root of a chain would make this a worse policy than LRU.
+                depths[c] = depth
+                heapq.heappush(heap, (-next_use(c, i), -depth, c))
+        while capacity and len(cache) > capacity:
+            victim = None
+            if policy == "lru":
+                for _ in range(len(order)):
+                    c = next(iter(order))
+                    if pins[c]:
+                        order.move_to_end(c)
+                        continue
+                    victim = c
+                    del order[c]
+                    break
+            else:
+                while heap:
+                    item = heapq.heappop(heap)
+                    if item[2] not in cache or pins[item[2]] or -item[0] != next_use(item[2], i):
+                        continue                # a pinned chunk comes back when it is unpinned
+                    victim = item[2]
+                    break
+            if victim is None:
+                overcommit += 1
+                break
+            cache.discard(victim)
+    return hits / max(1, total), overcommit
+
+
+def cache_model(records, sessions, kv_tokens, prefill_tps=0):
+    records = [r for r in records if r.get("ok", True) and r.get("t_last") and r["session"] < len(sessions)]
+    if not records or not kv_tokens:
+        return None
+    # A request meets the cache when the engine admits it, not when it is sent: at load it may wait a minute in the queue,
+    # with its prefix unprotected. Admission is read back from its first token and the prefill it did.
+    records = [dict(r, t_send=max(r["t_send"], r["t_first"] - max(r["input_tokens"] - (r.get("cached_tokens") or 0), 0) / prefill_tps))
+               if r.get("t_first") and prefill_tps else r for r in records]
+    records.sort(key=lambda r: r["t_send"])
+    prompts = prompt_chunks(records, sessions)
+    capacity = kv_tokens // (SIM_BLOCKS * 64)
+    lru, over = simulate(records, prompts, capacity, "lru")
+    belady, _ = simulate(records, prompts, capacity, "belady")
+    infinite, _ = simulate(records, prompts, 0, "lru")
+    counted = [r for r in records if not r.get("primer")]
+    input_tokens = sum(r["input_tokens"] for r in counted)
+    if not input_tokens:
+        return None
+    return {"pool_tokens": kv_tokens, "lru": round(lru, 4), "belady": round(belady, 4), "infinite": round(infinite, 4),
+            "over_pool_events": over, "input_tokens": input_tokens,
+            "measured": round(sum(min(r.get("cached_tokens") or 0, r["input_tokens"]) for r in counted) / input_tokens, 4)}
+
+
+# ------------------------------------------------------------------ one run, against the ceilings
+
+def busiest(row):
+    """The highest reading of each counter across GPUs: a ceiling on any one of them is a ceiling."""
+    gpus = row.get("gpu") or [{}]
+    if len(gpus) == 1:
+        return gpus[0]
+    return {k: max(g[k] for g in gpus if k in g) for k in set().union(*gpus)}
+
+
+def classify(rows):
+    """Each second's phase. The engine logs every prefill batch but only every so many decode steps, so a busy second with
+    no line is decode; and a large prefill batch outlasts the second its line landed in."""
+    rates = [x["input_throughput"] for row in rows for x in row.get("log") or []
+             if x["k"] == "p" and x.get("new_token", 0) >= 1024 and x.get("input_throughput")]
+    rate, until, out = percentile(rates, 50) if rates else 0, 0.0, []
+    for row in rows:
+        tokens = sum(x.get("new_token", 0) for x in row.get("log") or [] if x["k"] == "p")
+        t = row.get("t", 0)
+        if tokens and rate:
+            until = max(until, t) + tokens / rate
+        gpu = busiest(row)
+        out.append("prefill" if tokens or t < until else "idle" if gpu.get("gr", gpu.get("util", 0)) < 1 else "decode")
+    return out
+
+
+def decode_windows(rows, labels):
+    """Decode steps measured clean. A decode line's throughput covers the time since the last one, prefill included, so
+    only a window with no prefill in it says what a decode step costs. Yields (line, the window's GPU rows)."""
+    since, clean, first = [], True, True
+    for row, label in zip(rows, labels):
+        since.append(busiest(row))
+        clean = clean and label != "prefill"
+        lines = [x for x in row.get("log") or [] if x["k"] == "d"]
+        if lines:
+            line = lines[-1]
+            if clean and not first and line.get("gen_throughput", 0) > 0 and line.get("running_req"):
+                yield line, since
+            since, clean, first = [], True, False
+
+
+def log_extras(decode, prefill, retracts):
+    """What the engine's own lines say beyond batch and pool: how often a step ran outside a CUDA graph (and at which
+    decode batches), the tokens waiting for prefill, the draft acceptance rate, and retractions."""
+    out = {}
+    for label, lines in (("decode", decode), ("prefill", prefill)):
+        flagged = [x for x in lines if "cuda_graph" in x]
+        if flagged:
+            out[f"{label}_graph_share"] = round(mean(x["cuda_graph"] for x in flagged), 3)
+    eager = collections.Counter(int(x.get("running_req", 0)) for x in decode if x.get("cuda_graph") == 0.0)
+    if eager:
+        out["decode_eager_batches"] = dict(sorted(eager.items()))
+    pending = [x["pending_token"] for x in prefill if "pending_token" in x]
+    if pending:
+        out.update(pending_tokens_p50=percentile(pending, 50), pending_tokens_p90=percentile(pending, 90),
+                   pending_tokens_max=max(pending))
+    rates = [x["accept_rate"] for x in decode if "accept_rate" in x]
+    if rates:
+        out["accept_rate_mean"] = round(mean(rates), 3)
+    if retracts:
+        out["retractions"] = len(retracts)
+        out["retracted_reqs"] = int(sum(x.get("retracted_reqs", 0) for x in retracts))
+    return out
+
+
+def analyse(rows, records, metrics, machine, sessions):
+    """The numbers behind a run's report. Everything here is measured in the run; nothing comes from a datasheet."""
+    out = {"seconds": len(rows), "phases": {}}
+    if not rows:
+        return out
+    hbm = (machine or {}).get("hbm") or {}
+    full_scale = hbm.get("dram_gbs_at_100pct")           # GB/s at the counter's 100%
+    achievable = hbm.get("read_gbs")
+    labels = classify(rows)
+    phases = collections.defaultdict(list)
+    for row, label in zip(rows, labels):
+        phases[label].append(row)
+    for name, members in phases.items():
+        gpu = [busiest(r) for r in members]
+        cpu = [r["cpu"] for r in members if r.get("cpu")]
+        row = {"seconds": len(members), "share": round(len(members) / len(rows), 3)}
+        for key in ("gr", "sm", "occ", "tensor", "fp16", "fp32", "dram", "pcie_tx", "pcie_rx", "nvl_rx", "nvl_tx", "util", "sm_mhz", "watts"):
+            values = [g[key] for g in gpu if key in g]
+            if values:
+                row[key] = round(mean(values), 2)
+        if cpu:
+            row["cpu_top"], row["cpu_total"] = round(mean(c["top"] for c in cpu), 3), round(mean(c["total"] for c in cpu), 2)
+            row["cpu_thread"] = collections.Counter(c["thread"] for c in cpu).most_common(1)[0][0]
+        if full_scale and "dram" in row:
+            row["dram_gbs"] = round(row["dram"] / 100 * full_scale)
+        out["phases"][name] = row
+
+    # Decode, from windows that did nothing else: the step the engine logged against the bytes the GPU counted.
+    by_batch = collections.defaultdict(list)
+    for line, gpus in decode_windows(rows, labels):
+        counted = [g for g in gpus if "dram" in g]
+        if counted:
+            step_s = line["running_req"] * max(line.get("accept_len", 1.0), 1.0) / line["gen_throughput"]
+            by_batch[int(line["running_req"])].append((step_s, mean(g["dram"] for g in counted), mean(g.get("sm", 0) for g in counted),
+                                                       mean(g.get("tensor", 0) for g in counted)))
+    rows_by_batch = []
+    for batch in sorted(by_batch):
+        steps = by_batch[batch]
+        step_ms = 1e3 * percentile([s[0] for s in steps], 50)
+        row = {"batch": batch, "samples": len(steps), "step_ms": round(step_ms, 2), "dram": round(mean(s[1] for s in steps), 1),
+               "sm": round(mean(s[2] for s in steps), 1), "tensor": round(mean(s[3] for s in steps), 1)}
+        if full_scale and achievable:
+            gb_per_step = row["dram"] / 100 * full_scale * step_ms / 1e3
+            row["gb_per_step"], row["floor_ms"] = round(gb_per_step, 2), round(gb_per_step / achievable * 1e3, 2)
+        rows_by_batch.append(row)
+    out["decode_by_batch"] = rows_by_batch
+
+    # The serving trace, from the engine's log and the client's own timestamps.
+    logs = [x for row in rows for x in row.get("log") or []]
+    decode = [x for x in logs if x["k"] == "d"]
+    prefill = [x for x in logs if x["k"] == "p"]
+    records = [r for r in records if r.get("t_first") and r.get("t_last")]
+    serving = {"decode_lines": len(decode), "prefill_lines": len(prefill)}
+    if decode:
+        dp_ranks = max(1, len({x.get("dp", 0) for x in decode}))
+        running = [x.get("running_req", 0) * dp_ranks for x in decode]
+        queues = [x.get("queue_req", 0) * dp_ranks for x in decode]
+        gen_tps = [x.get("gen_throughput", 0) * dp_ranks for x in decode if x.get("gen_throughput")]
+        if dp_ranks > 1:
+            serving["dp_ranks"] = dp_ranks
+        serving.update(batch_mean=round(mean(running), 2), batch_p50=percentile(running, 50), batch_p90=percentile(running, 90),
+                       queue_mean=round(mean(queues), 2),
+                       queue_p90=percentile(queues, 90),
+                       accept_mean=round(mean(x.get("accept_len", 0) for x in decode), 2),
+                       gen_tps_p50=round(percentile(gen_tps, 50), 1),
+                       kv_usage_mean=round(mean(x.get("full_token_usage", 0) for x in decode), 3),
+                       kv_usage_p95=round(percentile([x.get("full_token_usage", 0) for x in decode], 95), 3),
+                       kv_usage_max=max(x.get("full_token_usage", 0) for x in decode),
+                       state_usage_mean=round(mean(x.get("mamba_usage", 0) for x in decode), 3),
+                       state_usage_p95=round(percentile([x.get("mamba_usage", 0) for x in decode], 95), 3),
+                       state_usage_max=max(x.get("mamba_usage", 0) for x in decode))
+    if prefill:
+        rates = [x.get("input_throughput", 0) for x in prefill if x.get("new_token", 0) >= 1024 and x.get("input_throughput")]
+        serving.update(prefill_tokens=int(sum(x.get("new_token", 0) for x in prefill)),
+                       cached_at_prefill=int(sum(x.get("cached_token", 0) for x in prefill)),
+                       prefill_tps_p50=round(percentile(rates, 50), 1) if rates else 0,
+                       prefill_kv_usage_max=max(x.get("full_token_usage", 0) for x in prefill),
+                       prefill_state_usage_max=max(x.get("mamba_usage", 0) for x in prefill))
+    if records:
+        points = sorted((t, d) for r in records for t, d in ((r["t_send"], 1), (r["t_last"], -1)))
+        level = weighted = 0.0
+        for (t0, d0), (t1, _) in zip(points, points[1:]):
+            level += d0
+            weighted += level * (t1 - t0)
+        span = points[-1][0] - points[0][0]
+        serving.update(requests=len(records), in_flight_mean=round(weighted / max(span, 1e-9), 2), span_s=round(span, 1))
+    slots = next((r["state_slots"] for r in reversed(rows) if r.get("state_slots")), 0)
+    if slots and decode:
+        used = [x.get("mamba_num", 0) for x in decode]
+        running = [x for x in decode if x.get("running_req")]
+        per = percentile([x.get("mamba_num", 0) / x["running_req"] for x in running], 50) if running else 0
+        serving.update(state_slots=slots, state_slots_running_max=int(max(used)), state_slots_per_request=round(per, 1))
+    serving.update(log_extras(decode, prefill, [x for x in logs if x["k"] == "r"]))
+    kv = next((r["kv_tokens"] for r in reversed(rows) if r.get("kv_tokens")), 0)
+    draft_kv = next((r["draft_kv_tokens"] for r in reversed(rows) if r.get("draft_kv_tokens")), 0)
+    if kv:
+        serving["kv_pool_tokens"] = kv
+    if draft_kv:
+        serving["draft_kv_pool_tokens"] = draft_kv
+    out["serving"] = serving
+    cached = None
+    with contextlib.suppress(KeyError, IndexError, TypeError):
+        if sessions and records:
+            cached = cache_model(records, sessions, kv, serving.get("prefill_tps_p50", 0))
+    out["cache"] = cached
+    return out
+
+
+def verdicts(a, machine):
+    """What each resource says. `binding` needs the measurement at its ceiling; nothing else may be called a ceiling."""
+    hbm = (machine or {}).get("hbm") or {}
+    phases, out = a.get("phases", {}), []
+    busy = [p for name, p in phases.items() if name != "idle"]
+    util = mean(p.get("util", 0) for p in busy)
+    achievable_pct = hbm.get("dram_pct_at_read") or 85.0
+
+    def add(resource, used, reading, ceiling=True):
+        out.append({"resource": resource, "used": round(used, 3) if used is not None else None,
+                    "binding": bool(ceiling and used is not None and used >= BINDING), "reading": reading})
+
+    decode = phases.get("decode")
+    prefill = phases.get("prefill")
+    for label, phase in (("decode", decode), ("prefill", prefill)):
+        if not phase or "dram" not in phase:
+            continue
+        used = phase["dram"] / achievable_pct
+        text = f"{label}: HBM at {used:.0%} of what this GPU sustains"
+        if "dram_gbs" in phase:
+            text += f" ({phase['dram_gbs']} GB/s of {hbm.get('read_gbs')} GB/s)"
+        add(f"memory ({label})", used, text)
+        sm, tensor, fp = phase.get("sm", 0), phase.get("tensor", 0), phase.get("fp16", 0) + phase.get("fp32", 0)
+        reached = max((c.get("tensor_pct") or 0 for c in ((machine or {}).get("compute") or {}).values()), default=0) or 100
+        add(f"compute ({label})", max(tensor / reached, fp / 100),
+            f"{label}: SM active {sm:.0f}%, tensor units {tensor:.0f}%, FP units {fp:.0f}%, occupancy {phase.get('occ', 0):.0f}%")
+        # Not ceilings, either of them. A running kernel with 10% of its SMs occupied still reads as a busy GPU, and the
+        # scheduler thread spins on the GPU, so it reads 99% with nothing to do.
+        add(f"GPU busy ({label})", phase.get("gr", 0) / 100,
+            f"{label}: a kernel was running {phase.get('gr', 0):.0f}% of the time. That says the GPU was occupied, not that it was full",
+            ceiling=False)
+        if "cpu_top" in phase:
+            spinning = (phases.get("idle") or {}).get("cpu_top", 0) >= BINDING
+            starved = phase.get("gr", 100) < 85
+            add(f"CPU thread ({label})", phase["cpu_top"],
+                f"{label}: busiest server thread `{phase.get('cpu_thread')}` at {phase['cpu_top']:.0%} of a core"
+                + (", and the same with the GPU idle, so it is spinning, not working" if spinning else "")
+                + (f", with the GPU waiting on it {100 - phase.get('gr', 0):.0f}% of the time" if starved and not spinning else ""),
+                ceiling=starved and not spinning)
+    links = max((max(p.get("pcie_tx", 0), p.get("pcie_rx", 0)) for p in busy), default=0) * 1.048576e-3
+    limit = ((machine or {}).get("pcie") or {}).get("h2d_gbs")
+    if limit:
+        add("PCIe", links / limit, f"PCIe peak phase {links:.1f} GB/s of {limit} GB/s")
+    nvlink = max((max(p.get("nvl_tx", 0), p.get("nvl_rx", 0)) for p in busy), default=0)
+    if nvlink:
+        add("NVLink", None, f"NVLink peak phase {nvlink * 1.048576e-3:.1f} GB/s")
+    serving = a.get("serving") or {}
+    if serving.get("kv_usage_max") is not None:
+        add("KV pool", serving["kv_usage_p95"], f"KV pool at decode: mean {serving['kv_usage_mean']:.0%}, p95 {serving['kv_usage_p95']:.0%}, "
+                                                f"max {serving['kv_usage_max']:.0%}")
+        text = (f"State pool at decode: mean {serving['state_usage_mean']:.0%}, p95 {serving['state_usage_p95']:.0%}, "
+                f"max {serving['state_usage_max']:.0%}")
+        slots = serving.get("state_slots")
+        if slots:
+            spare = slots - serving["state_slots_running_max"]
+            each = serving.get("state_slots_per_request") or 1
+            text += (f". The engine counts only running requests here: at most {serving['state_slots_running_max']} of {slots} slots, "
+                     f"{each:g} a request, which leaves {spare} for cached prefixes, about {spare / each:.0f} trajectories, "
+                     f"against {serving.get('in_flight_mean', 0):g} in flight")
+        add("state pool", serving["state_usage_p95"], text)
+    cache = a.get("cache")
+    if cache:
+        policy = max(0.0, cache["belady"] - cache["lru"])
+        capacity = max(0.0, cache["infinite"] - cache["belady"])
+        other = max(0.0, cache["lru"] - cache["measured"])
+        out.append({"resource": "cache", "used": cache["measured"] / max(cache["infinite"], 1e-9), "binding": False,
+                    "reading": f"Cache hit {cache['measured']:.1%}; LRU on this pool would get {cache['lru']:.1%}, perfect eviction "
+                               f"{cache['belady']:.1%}, an infinite pool {cache['infinite']:.1%}. So {policy:.1%} of input tokens are "
+                               f"lost to eviction policy, {capacity:.1%} to capacity, and {other:.1%} to something the token pool "
+                               f"does not explain (state slots, retraction, request order)."})
+    out.append({"resource": "util", "used": None, "binding": False, "reading": f"`nvidia-smi` utilization averaged {util:.0f}%. It is not a measure of any of the above."})
+    return out
+
+
+def report_lines(m, a, v, machine):
+    lines = [f"{m.get('id', 'run')}: seed {m.get('seed')}, load {m.get('load')}, {m.get('window_s', 0):g} s, ${m.get('income', 0):.2f}/GPU-h, "
+             f"{a['seconds']} s of counters"]
+    if not a["seconds"]:
+        return lines + ["No counters cover this run: the sampler was not running. Start it with `roofline sample &`."]
+    lines += ["", f"{'phase':<9}{'share':>6}{'GPU':>6}{'SM':>6}{'occ':>6}{'tensor':>8}{'FP':>6}{'DRAM':>7}{'GB/s':>7}{'PCIe':>8}{'top CPU':>9}"]
+    for name in ("decode", "prefill", "other", "idle"):
+        p = a["phases"].get(name)
+        if p:
+            pcie = max(p.get("pcie_tx", 0), p.get("pcie_rx", 0)) * 1.048576e-3
+            lines.append(f"{name:<9}{p['share']:>6.0%}{p.get('gr', 0):>5.0f}%{p.get('sm', 0):>5.0f}%{p.get('occ', 0):>5.0f}%{p.get('tensor', 0):>7.0f}%"
+                         f"{p.get('fp16', 0) + p.get('fp32', 0):>5.0f}%{p.get('dram', 0):>6.0f}%{p.get('dram_gbs', 0):>7}{pcie:>8.2f}{p.get('cpu_top', 0):>9.0%}")
+    if a.get("decode_by_batch"):
+        lines += ["", "Decode, from windows with no prefill in them (bytes are counted, not modelled):",
+                  f"{'batch':>6}{'seconds':>9}{'step ms':>9}{'GB/step':>9}{'HBM floor ms':>14}{'room':>7}{'DRAM':>7}{'SM':>6}"]
+        for r in a["decode_by_batch"]:
+            room = r["step_ms"] / r["floor_ms"] if r.get("floor_ms") else 0
+            lines.append(f"{r['batch']:>6}{r['samples']:>9}{r['step_ms']:>9.1f}{r.get('gb_per_step', 0):>9.1f}{r.get('floor_ms', 0):>14.1f}{room:>6.1f}x{r['dram']:>6.0f}%{r['sm']:>5.0f}%")
+        lines.append("The floor is these bytes at this GPU's sustained bandwidth. It holds for this step's design: a step that moves "
+                     "fewer bytes has a lower one.")
+    s = a.get("serving") or {}
+    if s.get("requests") or s.get("decode_lines"):
+        lines += ["", f"Serving: {s.get('requests', 0)} requests, {s.get('in_flight_mean', 0)} in flight on average; decode batch mean "
+                      f"{s.get('batch_mean', 0)}, p50 {s.get('batch_p50', 0):g}, p90 {s.get('batch_p90', 0):g}; queue mean {s.get('queue_mean', 0)}, p90 {s.get('queue_p90', 0):g}; "
+                      f"accept {s.get('accept_mean', 0)}; {s.get('gen_tps_p50', 0)} tok/s decode, {s.get('prefill_tps_p50', 0)} tok/s prefill; "
+                      f"{s.get('prefill_tokens', 0):,} tokens prefilled"]
+    extra = []
+    for label in ("decode", "prefill"):
+        if f"{label}_graph_share" in s:
+            extra.append(f"CUDA graph on {s[label + '_graph_share']:.0%} of {label} lines")
+    if s.get("decode_eager_batches"):
+        extra.append("decode without a graph at batch " + ", ".join(f"{b} ({n}x)" for b, n in list(s["decode_eager_batches"].items())[:8]))
+    if "pending_tokens_p90" in s:
+        extra.append(f"tokens waiting for prefill p50 {s['pending_tokens_p50']:,.0f}, p90 {s['pending_tokens_p90']:,.0f}, max {s['pending_tokens_max']:,.0f}")
+    if "accept_rate_mean" in s:
+        extra.append(f"draft accept rate {s['accept_rate_mean']:.2f}")
+    extra.append(f"{s.get('retractions', 0)} retractions" + (f" ({s['retracted_reqs']} requests)" if s.get("retractions") else ""))
+    if s.get("kv_pool_tokens"):
+        extra.append(f"KV pool {s['kv_pool_tokens']:,} tokens" + (f" (draft model's own pool {s['draft_kv_pool_tokens']:,})" if s.get("draft_kv_pool_tokens") else ""))
+    if s.get("decode_lines") or s.get("prefill_lines"):
+        lines.append("Engine log: " + "; ".join(extra) + ".")
+    lines += [""]
+    lines += [("BINDING  " if x["binding"] else "         ") + x["reading"] for x in v]
+    bound = [x["resource"] for x in v if x["binding"]]
+    counted = any("dram" in phase for phase in a["phases"].values())
+    lines += ["", ("Measured at a ceiling: " + ", ".join(bound) + "." if bound else
+                   "Nothing here measured at its ceiling, so no resource limit explains this income." if counted else
+                   "This GPU gave no memory or compute counters here, so this run says nothing about either.")]
+    if not machine:
+        lines.append("No machine ceilings on file, so percentages are of the counter's maximum. Run `roofline machine` with the server stopped.")
+    return lines
+
+
+def find_records(m):
+    for path in (m.get("trace"),):
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            with gzip.open(path, "rt") as f:
+                return json.load(f).get("records") or []
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        return json.loads(Path(m["path"]).with_name("details.json").read_text()).get("records") or []
+    return []
+
+
+def report_for(m, explore):
+    """Everything a run's report needs. The counters come from the slice kept with the run, or the live file."""
+    kept = Path(m["counters"]) if m.get("counters") else None
+    rows = []
+    if kept and kept.is_file():
+        rows = counters_between(0, float("inf"), kept)
+    elif m.get("t_start"):
+        rows = counters_between(m["t_start"], m["t_end"])
+    records, machine = find_records(m), load_machine()
+    a = analyse(rows, records, m, machine, explore.load_sessions())
+    return a, verdicts(a, machine), machine
+
+
+def cmd_run(args):
+    explore = load_explore()
+    mem = explore.load()
+    m = explore.find_measurement(mem, args.measurement)
+    a, v, machine = report_for(m, explore)
+    if args.json:
+        print(json.dumps({"analysis": a, "verdicts": v}))
+    else:
+        print("\n".join(report_lines(m, a, v, machine)))
+
+
+# ------------------------------------------------------------------ one step, kernel by kernel
+
+def union(spans):
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return sum(e - s for s, e in merged)
+
+
+# The kernel registry: which library a kernel comes from, what it does, and which skill owns changing it. Patterns follow
+# each library's naming convention (cuBLASLt's nvjet_/splitKreduce, DeepGEMM's deep_gemm::, FA3's flash::, flashinfer's
+# namespaces, FLA's Triton kernel names, torch's at::native::, inductor's triton_poi_), checked in order, so a specific
+# row sits above a general one it would also match. A kernel no row names is reported by name as unknown: add a row for
+# it rather than letting it hide in "other". Sources are relative to python/sglang (K: = python/sglang/kernels/, 0.5.22).
+KERNELS = (
+    # Mamba2 SSM (mamba_ssm / sglang's ssd ops)
+    (r"_chunk_(scan|state|cumsum)_fwd|_state_passing_fwd|_bmm_chunk_fwd|selective_(scan|state_update)|_selective_scan",
+     "SSM (Mamba2)", "mamba_ssm ssd kernels via srt/layers/attention/mamba", "serving-kernels"),
+    # GDN: chunked prefill, recurrent decode/verify, ReplaySSM verify state, conv, glue, state commit
+    (r"\bchunk_(gated_delta|fwd|scaled_dot|local_cumsum)|solve_tril|recompute_w_u|merge_16x16|delta_rule_cp|CPDeltaRule|flashinfergdn",
+     "GDN prefill (chunk)", "FLA chunk.py (K:ops/attention/fla) or flashinfer GDN CuTe DSL (linear/kernels/gdn_flashinfer.py)", "serving-kernels"),
+    (r"gdn_replayssm|replayssm|_advance_gdn_spec_cursors|_fused_replay_state_indices",
+     "GDN verify state (ReplaySSM)", "K:ops/attention/fla/gdn_replayssm_spec_decode.py", "serving-speculative-decoding"),
+    (r"fused_recurrent|delta_rule|gated_delta",
+     "GDN recurrent", "K:ops/attention/fla/fused_sigmoid_gating_recurrent.py, fused_recurrent.py", "serving-kernels"),
+    (r"causal_conv1d|conv1d_(fwd|update)",
+     "GDN conv", "K:ops/mamba/causal_conv1d_triton.py", "serving-kernels"),
+    (r"mamba_state_scatter|conv_window_scatter|state_scatter|_fused_slot_clear",
+     "state commit (scatter)", "K:ops/mamba/mamba_state_scatter_triton.py (hybrid_linear_attn_backend.py, spec_utils.py)", "serving-cache"),
+    (r"qkvzba|qkv_split_gdn|fused_gdn_gating|l2norm_fwd|_layer_norm_fwd_1pass",
+     "GDN glue (proj/gating/norm)", "K:ops/attention/triton_gdn_fused_proj.py; fla/fused_gdn_gating.py, l2norm.py, layernorm_gated.py", "serving-fusion"),
+    # speculative decoding's own kernels
+    (r"_draft_|draft_cache_locs|VerifyTree|verify_tree|_verify_|_build_chain_tree|_selector_walk|dflash|eagle|tree_speculative|build_tree",
+     "speculative (draft/verify)", "K:ops/speculative, srt/speculative (eagle_utils.py, dflash_utils.py), sgl_kernel speculative", "serving-speculative-decoding"),
+    # KV writes and the per-step attention metadata
+    (r"store_kvcache|set_kv_buffer|req_to_token|kv_indices|_fused_metadata|compute_position|alloc_(extend|decode)|copy_kv",
+     "KV write / metadata", "sgl_kernel store_kvcache; K:ops/attention/metadata.py, K:ops/kvcache/kv_indices.py", "serving-fusion"),
+    # full attention
+    (r"FlashAttnFwd|flash_fwd|flash::|fmha|flash_attn|flashmla|cutlass_mla|\bmla_|sdpa|scaled_dot_product|paged_attention",
+     "attention", "FA3 (sgl_kernel) via layers/attention/flashattention_backend.py", "serving-kernels"),
+    (r"flashinfer::(Batch\w*(Prefill|Decode)|\w*MergeState|\w*Attention)|BatchMLA|MergeStates",
+     "attention", "flashinfer via layers/attention/flashinfer_backend.py (extend, decode and verify)", "serving-kernels"),
+    (r"^_fwd_(grouped_)?kernel(_stage\d)?$|extend_attention|decode_attention",
+     "attention", "Triton attention backend (layers/attention/triton_ops)", "serving-kernels"),
+    (r"qk_rmsnorm_rope|qk_norm_rope|norm_rope|rotary|rope|_fused_sigmoid_mul_kernel",
+     "attention glue (rope/norm)", "K:ops/attention/fused_qk_rmsnorm_rope_gate.py, K:ops/elementwise; layers/rotary_embedding", "serving-fusion"),
+    # MoE
+    (r"_router_|moe_fused_gate|topk_softmax|grouped_topk|moe_topk|moe_align|count_and_sort_expert|expert_tokens|_moe_align",
+     "MoE routing", "K:ops/moe/moe_fused_gate.py, moe_align_small_numel.py; sgl_kernel moe_align_block_size", "serving-kernels"),
+    (r"moe_sum|moe_combine|moe_finalize|finalizeMoeRouting|expandInputRows|_fused_gate_sigmoid_mul_add",
+     "MoE combine / shared gate", "sgl_kernel moe_sum_reduce; K:ops/moe/fused_moe_triton_kernels.py; K:ops/elementwise", "serving-kernels"),
+    (r"fused_moe|moe_gemm|MoeGemm|cutlass_moe|m_grouped|grouped_gemm|moe_mm|fp8_moe",
+     "MoE experts", "K:ops/moe/fused_moe_triton_kernels.py (srt/layers/moe/moe_runner)", "serving-kernels"),
+    # quantization and GEMMs
+    (r"per_token_group_quant|per_tensor_quant|per_token_quant|scaled_fp8_quant|fp8_quant|quant_fp8|ConvertToFloat8|_quant_kernel",
+     "FP8 activation quant", "sgl_kernel per_token_group_quant; K:ops/quantization/fp8_kernel.py (layers/quantization/fp8_utils.py)", "serving-kernels"),
+    (r"deep_gemm|fp8_gemm|w8a8|fp8_blockwise|scaled_mm|block_fp8_matmul|cutlass_scaled",
+     "GEMM (FP8)", "DeepGEMM (deep_gemm_wrapper) or Triton w8a8_block_fp8_matmul (layers/quantization/fp8.py)", "serving-kernels"),
+    (r"nvjet_|cublas|splitKreduce|xmma|gemv|gemmSN|gemmk1|ampere_\w*gemm|sm\d+_\w*gemm",
+     "GEMM (BF16, cuBLAS)", "cuBLASLt via torch F.linear: dense projections, LM head", "serving-kernels"),
+    (r"cutlass\w*[Gg]emm|gemm|matmul",
+     "GEMM (other)", "CUTLASS or Triton GEMM", "serving-kernels"),
+    # the small kernels around them
+    (r"rmsnorm|RMSNorm|rms_norm|layernorm|layer_norm|LayerNorm|group_norm",
+     "norm", "flashinfer norm / sgl_kernel via layers/layernorm.py", "serving-fusion"),
+    (r"act_and_mul|silu|gelu|swiglu|relu",
+     "activation", "sgl_kernel via layers/activation.py", "serving-fusion"),
+    (r"flashinfer::sampling|RadixTopK|TopKByValue|top_k_top_p|top_p|min_p|multinomial|ArgMaxOps|argmax|SoftMax|softmax|distribution_elementwise|gumbel",
+     "sampling", "flashinfer.sampling / torch via layers/sampler.py, logits_processor.py", "serving-kernels"),
+    (r"nccl|all_?reduce|cross_device_reduce|custom_ar|one_shot|two_shot|all_?gather|reduce_scatter",
+     "communication", "NCCL / sgl_kernel custom all-reduce", "serving-kernels"),
+    (r"^triton_(poi|red|per|tem)_",
+     "compiled glue (inductor)", "torch.compile / piecewise CUDA graph glue", "serving-fusion"),
+    (r"at::native::|at_cuda_detail::|^void at::|\bc10::|memcpy|memset|direct_copy|CatArrayBatchedCopy|elementwise_kernel|_small_copy|_gather_rows",
+     "torch glue (eager)", "torch eager ops: copies, index, fill, casts", "serving-fusion"),
+)
+_KERNELS = [(re.compile(p), fam, src, owner) for p, fam, src, owner in KERNELS]
+UNKNOWN = "unknown"
+
+
+@functools.lru_cache(maxsize=4096)
+def kernel_entry(name):
+    """(family, source, owner skill) of one kernel name, from the registry; (unknown, "", "") when no row names it."""
+    for pattern, fam, src, owner in _KERNELS:
+        if pattern.search(name):
+            return fam, src, owner
+    return UNKNOWN, "", ""
+
+
+def family(name):
+    return kernel_entry(name)[0]
+
+
+STEP_SPAN = re.compile(r"^step\[(\w+) bs=(\d+)(?: toks=(\d+))?")
+
+
+def span_stage(kind, toks):
+    """decode or prefill for a step span. The draft model's forward extending a prefill carries toks=, as EXTEND does."""
+    if kind == "DRAFT":
+        return "prefill" if toks is not None else "decode"
+    if "EXTEND" in kind or "PREFILL" in kind or kind == "MIXED":
+        return "prefill"
+    return "idle" if kind == "IDLE" else "decode"
+
+
+def step_spans(events):
+    """SGLang's own per-forward spans (0.5.22 on: ModelRunner.forward wraps each forward in `step[KIND bs=N toks=T ...]`),
+    as [{start, end, name, kind, bs, toks, stage, target, side}] by start. The GPU copy of a span (gpu_user_annotation)
+    covers the kernels the forward launched, graph replays included, once per stream; the copies of one span share its
+    External id and are joined. Without GPU copies, the CPU spans (which run ahead of the GPU under overlap)."""
+    for side in ("gpu_user_annotation", "user_annotation"):
+        groups = {}
+        for e in events:
+            if e.get("cat") != side or e.get("ph") != "X":
+                continue
+            name = str(e.get("name", ""))
+            found = STEP_SPAN.match(name)
+            if not found:
+                continue
+            ext = (e.get("args") or {}).get("External id")
+            key = (name, ext) if ext is not None else (name, e["ts"])
+            start, end = e["ts"], e["ts"] + e.get("dur", 0)
+            if key in groups:
+                g = groups[key]
+                g["start"], g["end"] = min(g["start"], start), max(g["end"], end)
+            else:
+                kind, bs, toks = found.group(1), int(found.group(2)), found.group(3)
+                toks = int(toks) if toks is not None else None
+                groups[key] = {"start": start, "end": end, "name": name, "kind": kind, "bs": bs, "toks": toks,
+                               "stage": span_stage(kind, toks), "target": kind != "DRAFT", "side": side, "ext": ext}
+        if groups:
+            return sorted(groups.values(), key=lambda s: s["start"])
+    return []
+
+
+def owner_of(spans, starts, t):
+    """The span holding time t (the latest-starting one, if neighbours overlap), or None."""
+    i = bisect.bisect_right(starts, t) - 1
+    for j in range(i, max(i - 4, -1), -1):
+        if t <= spans[j]["end"]:
+            return j
+    return None
+
+
+def step_lines(spans, kernels, summary=None):
+    """Step time and the forwards by kind and shape, from the engine's step spans."""
+    targets = [s for s in spans if s["target"]]
+    by_stage = collections.defaultdict(list)
+    shape = lambda s: (s["stage"], s["kind"], s["bs"], s["toks"])
+    gaps = collections.defaultdict(list)
+    for a, b in zip(targets, targets[1:]):
+        by_stage[a["stage"]].append((b["start"] - a["start"]) / 1e3)
+        gaps[shape(a)].append((b["start"] - a["start"]) / 1e3)
+    starts = [s["start"] for s in spans]
+    inside = [0.0] * len(spans)
+    outside = collections.Counter()
+    for start, end, name in kernels:
+        i = owner_of(spans, starts, start)
+        if i is None:
+            outside[name] += (end - start) / 1e3
+        else:
+            inside[i] += (end - start) / 1e3
+    side = "GPU" if spans[0]["side"] == "gpu_user_annotation" else "CPU (no GPU copies of the spans in this trace)"
+    if summary is not None:
+        summary["stage"] = {stage: {"step_ms_p50": round(percentile(g, 50), 3), "step_ms_p90": round(percentile(g, 90), 3),
+                                    "steps": len(g)} for stage, g in by_stage.items() if g}
+    parts = [f"{stage} median {percentile(g, 50):.2f} ms, p90 {percentile(g, 90):.2f} ms, longest {max(g):.1f} ms ({len(g)} steps)"
+             for stage, g in sorted(by_stage.items()) if g]
+    lines = [f"Step time, from the engine's own step[...] spans ({side} side, one target-model forward to the next): "
+             + ("; ".join(parts) if parts else "only one target forward in this trace") + "."]
+    if len(by_stage) > 1:
+        lines.append("Decode and prefill steps are timed apart: a mean over both describes neither, and the profiler slows both.")
+    rows = collections.defaultdict(lambda: {"n": 0, "span": [], "kern": 0.0})
+    for i, s in enumerate(spans):
+        r = rows[shape(s)]
+        r["n"] += 1
+        r["span"].append((s["end"] - s["start"]) / 1e3)
+        r["kern"] += inside[i]
+    order = sorted(rows.items(), key=lambda kv: -sum(kv[1]["span"]))
+    lines += ["", f"{'stage':<8}{'forward':<9}{'bs':>5}{'toks':>7}{'count':>7}{'step ms':>9}{'p90':>8}{'GPU span ms':>13}{'kernels ms':>12}"]
+    for (stage, kind, bs, toks), r in order[:12]:
+        g = gaps.get((stage, kind, bs, toks))
+        step = f"{percentile(g, 50):>9.2f}{percentile(g, 90):>8.2f}" if g else f"{'-':>9}{'-':>8}"
+        lines.append(f"{stage:<8}{kind[:8]:<9}{bs:>5}{toks if toks is not None else '-':>7}{r['n']:>7}{step}"
+                     f"{percentile(r['span'], 50):>13.2f}{r['kern'] / r['n']:>12.2f}")
+    if len(order) > 12:
+        lines.append(f"... and {len(order) - 12} more shapes")
+    lines.append("step ms runs from a target forward to the next one (draft forwards ride inside it); GPU span ms is one "
+                 "forward's GPU window; kernels ms is the kernel time that starts inside it, summed over streams, so it can "
+                 "exceed the span when streams overlap.")
+    if outside and targets:
+        total = sum(outside.values())
+        top = ", ".join(f"{n[:48]} {ms / len(targets):.2f}" for n, ms in outside.most_common(3))
+        lines.append(f"Outside every step span: {total / len(targets):.2f} ms/step of kernels: work between forwards, such as a "
+                     f"multi-step draft that runs under its own annotation, or the state commit after a verify ({top}).")
+    return lines
+
+
+FRAME = re.compile(r"(?:^|/)(sglang/\S+?\.py)\(\d+\): (\w+)")
+
+
+def code_map():
+    """Each design's code, from the design manager (`explore code-map`): {} outside an engagement."""
+    try:
+        ex = load_explore()
+        if not ex.MEMORY.is_file():
+            return {}
+        return ex.design_code(ex.load())
+    except Exception:                               # roofline step must work on any trace, with or without a plan
+        return {}
+
+
+def design_lines(events, kernels, steps, code, summary=None):
+    """Profile time in each design's code: kernels it added (by name), CPU time in the functions it changed (Python frames,
+    when the trace has them), and its own `design:P<k>` spans. Graph-replayed kernels carry no frames, so a design whose
+    code runs inside a CUDA graph is found by its kernels' names or not at all."""
+    if not code:
+        return []
+    frames = [e for e in events if e.get("ph") == "X" and e.get("cat") == "python_function"]
+    marks = [e for e in events if e.get("ph") == "X" and e.get("cat") == "user_annotation"
+             and str(e.get("name", "")).startswith("design:")]
+    lines = ["", "Time in each design's code (`explore code-map`: the files, functions and kernels its patch touches):"]
+    for pid, c in sorted(code.items(), key=lambda kv: int(kv[0][1:]) if kv[0][1:].isdigit() else 0):
+        names = [k for k in c.get("kernels") or [] if len(k) > 3]
+        hit = re.compile(r"\b(?:" + "|".join(map(re.escape, names)) + r")\b") if names else None
+        kern = collections.Counter()
+        for start, end, name in kernels:
+            if hit and hit.search(name):
+                kern[name] += (end - start) / 1e3
+        files = {f[f.find("sglang/"):] for f in c.get("files") or [] if "sglang/" in f}
+        funcs = set(c.get("functions") or [])
+        cpu = collections.defaultdict(list)
+        for e in frames:
+            found = FRAME.search(str(e.get("name", "")))
+            if found and found.group(1) in files and found.group(2) in funcs:
+                cpu[e.get("tid")].append((e["ts"], e["ts"] + e.get("dur", 0)))
+        cpu_ms = sum(union(v) for v in cpu.values()) / 1e3
+        span_ms = sum(e.get("dur", 0) for e in marks if str(e["name"]).split()[0] in (f"design:{pid}", f"design:{pid}]")) / 1e3
+        kern_ms = sum(kern.values())
+        parts = []
+        if kern_ms:
+            parts.append(f"its kernels {kern_ms / steps:.2f} ms/step ({', '.join(n[:40] for n, _ in kern.most_common(2))})")
+        if cpu_ms:
+            parts.append(f"CPU in its functions {cpu_ms / steps:.2f} ms/step")
+        if span_ms:
+            parts.append(f"its design:{pid} spans {span_ms / steps:.2f} ms/step")
+        sig = f"; signal {c['signal']}" if c.get("signal") else ""
+        if parts:
+            lines.append(f"  {pid} [{c['layer']}] {c['title'][:50]}: " + "; ".join(parts) + sig)
+        else:
+            why = ("no Python frames in this trace (`profile-traffic --with-stack`)" if not frames else
+                   "none of its functions ran in this window")
+            lines.append(f"  {pid} [{c['layer']}] {c['title'][:50]}: nothing found: {why}; kernels it adds: "
+                         f"{', '.join(names[:3]) or 'none'}. Wrap its code in `profile_range(\"design:{pid}\")` to see it{sig}.")
+        if summary is not None:
+            summary.setdefault("designs", {})[pid] = {"kernel_ms": round(kern_ms / steps, 4), "cpu_ms": round(cpu_ms / steps, 4),
+                                                      "span_ms": round(span_ms / steps, 4)}
+    return lines
+
+
+def graph_share(events, kernels_by_corr):
+    """The share of kernel time launched by a CUDA graph replay, or None when the trace keeps no launch events."""
+    graph = {(e.get("args") or {}).get("correlation") for e in events
+             if e.get("cat") == "cuda_runtime" and e.get("name") in ("cudaGraphLaunch", "cudaGraphLaunch_v10000")}
+    graph.discard(None)
+    total = sum(kernels_by_corr.values())
+    if not graph or not total:
+        return None
+    return sum(d for c, d in kernels_by_corr.items() if c in graph) / total
+
+
+def step_report(events, steps, machine, summary=None, code=None):
+    raw = [e for e in events if e.get("ph") == "X" and e.get("cat") == "kernel"]
+    kernels = [(e["ts"], e["ts"] + e["dur"], e.get("name", "?")) for e in raw]
+    if not kernels:
+        return ["No kernels in this trace: it was taken without GPU activity."]
+    span = (max(k[1] for k in kernels) - min(k[0] for k in kernels)) / 1e6
+    busy = union([k[:2] for k in kernels]) / 1e6
+    spans = step_spans(events)
+    targets = sum(1 for s in spans if s["target"])
+    marks = sorted(e["ts"] for e in events if e.get("ph") == "X" and e.get("cat") == "user_annotation"
+                   and str(e.get("name", "")).startswith("scheduler.get_next_batch"))
+    steps = steps or targets or len(marks) or 1
+    lines = []
+    if targets:
+        lines += step_lines(spans, kernels, summary) + [""]
+    else:
+        # Before 0.5.22 there are no step spans: one scheduler.get_next_batch_to_run a step (profile-traffic writes one
+        # per step too). Only if there is none, any scheduler annotation, which is right only when there is one per step.
+        if not marks:
+            marks = sorted(e["ts"] for e in events if e.get("ph") == "X" and e.get("cat") == "user_annotation"
+                           and str(e.get("name", "")).startswith("scheduler"))
+        gaps = [(b - a) / 1e3 for a, b in zip(marks, marks[1:])]
+        if gaps:
+            lines.append(f"Step time: median {percentile(gaps, 50):.2f} ms, p90 {percentile(gaps, 90):.2f} ms, longest {max(gaps):.0f} ms. "
+                         f"A mean over decode and prefill steps describes neither, and the profiler slows both.")
+    per = collections.defaultdict(lambda: [0.0, 0])
+    for start, end, name in kernels:
+        per[name][0] += (end - start) / 1e6
+        per[name][1] += 1
+    floor_us = ((machine or {}).get("launch") or {}).get("graph_node_us")
+    lines += [f"{steps} steps, {span * 1e3 / steps:.2f} ms each; GPU busy {busy / span:.1%}, gap {(span - busy) * 1e3 / steps:.2f} ms/step; {len(kernels) / steps:.0f} kernel launches/step"]
+    by_corr = collections.Counter()
+    for e in raw:
+        by_corr[(e.get("args") or {}).get("correlation")] += e["dur"]
+    share = graph_share(events, by_corr)
+    if share is not None:
+        lines.append(f"{share:.0%} of kernel time was launched by CUDA graph replays: those kernels carry no Python frames, so "
+                     f"their owner comes from the kernel registry below, not from a stack.")
+    lines += ["", f"{'ms/step':>8}{'%busy':>7}{'calls':>7}{'us/call':>9}  {'family':<24}kernel"]
+    for name, (seconds, calls) in sorted(per.items(), key=lambda kv: -kv[1][0])[:18]:
+        lines.append(f"{seconds * 1e3 / steps:>8.3f}{seconds / busy:>7.1%}{calls / steps:>7.1f}{seconds * 1e6 / calls:>9.1f}  "
+                     f"{family(name)[:23]:<24}{name[:64]}")
+    groups = collections.defaultdict(lambda: [0.0, None, 0.0])
+    for name, (seconds, _) in per.items():
+        g = groups[family(name)]
+        g[0] += seconds
+        if seconds > g[2]:
+            g[1], g[2] = name, seconds
+    ids = family_signals()
+    lines += ["", "By family (kernel registry: KERNELS in roofline; signal: the codebook id a design names to move it):",
+              f"{'ms/step':>8}{'%busy':>7}  {'family':<30}{'owner':<30}{'signal':<24}biggest kernel"]
+    for fam, (seconds, top, _) in sorted(groups.items(), key=lambda kv: -kv[1][0]):
+        owner = kernel_entry(top)[2] if fam != UNKNOWN else "-"
+        lines.append(f"{seconds * 1e3 / steps:>8.2f}{seconds / busy:>7.1%}  {fam:<30}{owner:<30}{ids.get(fam, '-'):<24}{top[:40]}")
+    if summary is not None:
+        summary["family_ms"] = {fam: round(g[0] * 1e3 / steps, 4) for fam, g in groups.items()}
+        summary["steps"], summary["busy_share"] = steps, round(busy / span, 4)
+    unknown = sorted(((s, n) for n, (s, _) in per.items() if family(n) == UNKNOWN), reverse=True)
+    if unknown:
+        lines.append(f"Unknown to the registry: {len(unknown)} kernels, {sum(s for s, _ in unknown) / busy:.1%} of busy time. The biggest:")
+        lines += [f"  {s * 1e3 / steps:>8.3f} ms/step  {n[:110]}" for s, n in unknown[:5]]
+    small = [(seconds, calls) for seconds, calls in per.values() if seconds / calls < 20e-6]
+    if small:
+        calls = sum(c for _, c in small) / steps
+        total = sum(s for s, _ in small) * 1e3 / steps
+        text = f"Kernels under 20 us: {calls:.0f} launches, {total:.2f} ms/step. These are limited by launch latency, not by bandwidth or compute"
+        if floor_us:
+            text += f" (a graph node costs {floor_us} us here), so fusing them can move time no roofline counts"
+        lines.append(text + ".")
+    lines.append("A kernel at its roofline at this shape can still go: fewer launches, fewer bytes per step, or a different step.")
+    return lines + design_lines(events, kernels, steps, code_map() if code is None else code, summary)
+
+
+def family_signals():
+    """Kernel family -> its codebook id (codebook.json beside serving-plan)."""
+    skills = Path(__file__).resolve().parent.parent
+    path = skills / "serving-plan" / "codebook.json"
+    if not path.is_file():                    # S800's source tree: the codebook is in its adapter
+        path = skills.parent / "adapter" / "skills" / "serving-plan" / "codebook.json"
+    try:
+        return {r["family"]: r["id"] for r in json.loads(path.read_text()).get("signals", []) if r.get("family")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def cmd_step(args):
+    opener = gzip.open if args.trace.endswith(".gz") else open
+    with opener(args.trace, "rt") as f:
+        events = json.load(f)["traceEvents"]
+    summary = {"trace": str(Path(args.trace).resolve())}
+    print("\n".join(step_report(events, args.steps, load_machine(), summary)))
+    # Beside the trace: what explore reads a design's profile signal from (step.*, kernel.* in the codebook).
+    out = Path(args.summary) if args.summary else Path(re.sub(r"(\.json)?(\.gz)?$", "", args.trace) + ".summary.json")
+    try:
+        out.write_text(json.dumps(summary))
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------ one kernel, in isolation
+
+def read_ncu(report):
+    text = subprocess.run(["ncu", "-i", report, "--page", "details"], capture_output=True, text=True, timeout=120).stdout
+    keep = ("Memory Throughput", "DRAM Throughput", "Compute (SM) Throughput", "L2 Cache Throughput", "L1/TEX Cache Throughput",
+            "Achieved Occupancy", "Theoretical Occupancy", "Duration", "Sectors/Req", "L2 Hit Rate")
+    lines, name = [], ""
+    for line in text.splitlines():
+        if line.startswith("  ") and not line.startswith("   ") and line.strip():
+            name = line.strip()[:70]
+            lines.append(name)
+        elif any(k in line for k in keep):
+            lines.append("    " + " ".join(line.split())[:90])
+    return lines
+
+
+def cmd_kernel(args):
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        sys.exit("roofline kernel -- python3 repro.py")
+    gpus, rows, stop = Gpus(), [], threading.Event()
+
+    def watch():
+        while not stop.is_set():
+            gpus.begin()
+            time.sleep(0.25)
+            rows.append(gpus.end()[0])
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    began = time.perf_counter()
+    done = subprocess.run(command)
+    stop.set()
+    thread.join()
+    busy = [r for r in rows if r.get("gr", 0) >= 5] or rows      # not a higher bar: small kernels read low
+    machine = load_machine()
+    hbm = (machine or {}).get("hbm") or {}
+    print(f"\n{time.perf_counter() - began:.1f} s, {len(busy)} busy quarter-seconds of {len(rows)}, exit {done.returncode}")
+    for key, label in (("gr", "GPU busy"), ("sm", "SM active"), ("occ", "SM occupancy"), ("tensor", "tensor units"), ("fp16", "FP16"),
+                       ("fp32", "FP32"), ("dram", "DRAM")):
+        if any(key in r for r in busy):
+            print(f"  {label:<14}{mean(r.get(key, 0) for r in busy):6.1f}%")
+    dram = mean(r.get("dram", 0) for r in busy)
+    if hbm.get("dram_gbs_at_100pct"):
+        print(f"  bandwidth     {dram / 100 * hbm['dram_gbs_at_100pct']:6.0f} GB/s of {hbm['read_gbs']} GB/s sustained "
+              f"({dram / (hbm.get('dram_pct_at_read') or 85.0):.0%})")
+    if args.ncu:
+        report = str(SCRATCH / "roofline" / "kernel")
+        Path(report).parent.mkdir(parents=True, exist_ok=True)
+        # Clocks and caches as the server runs them (ncu locks clocks to base and flushes caches by default), so its
+        # durations are comparable with `roofline step`'s traced ones.
+        got = subprocess.run(["ncu", "--set", "full", "--clock-control", "none", "--cache-control", "none",
+                              "--kernel-name", f"regex:{args.ncu}", "--kernel-name-base", "function",
+                              "--launch-count", "5", "-f", "-o", report, *command], capture_output=True, text=True)
+        if "ERR_NVGPUCTRPERM" in got.stdout + got.stderr:
+            print("ncu has no access to the GPU's counters in this sandbox; the numbers above are from the same hardware.")
+        elif Path(report + ".ncu-rep").is_file():
+            print("\n".join(read_ncu(report + ".ncu-rep")))
+    sys.exit(done.returncode)
+
+
+def cmd_status(args):
+    machine = load_machine()
+    fresh = COUNTERS.is_file() and time.time() - COUNTERS.stat().st_mtime < 10
+    print(f"Sampler: {'running' if fresh else 'not running'}, {COUNTERS}")
+    print("Per-kernel counters: `roofline kernel --ncu NAME -- CMD` runs ncu and says if this sandbox may not read them.")
+    print("\n".join(machine_lines(machine)) if machine else "No machine ceilings yet: `roofline machine`, with the server stopped.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.set_defaults(func=cmd_status)
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("machine", help="measure this machine's ceilings").set_defaults(func=cmd_machine)
+    s = sub.add_parser("run", help="one traffic run against the ceilings")
+    s.add_argument("measurement", nargs="?")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_run)
+    s = sub.add_parser("step", help="one profiler trace, kernel by kernel")
+    s.add_argument("trace")
+    s.add_argument("--steps", type=int, help="how many steps the trace covers, if its annotations do not say")
+    s.add_argument("--summary", help="where to write the step summary (default: beside the trace, .summary.json)")
+    s.set_defaults(func=cmd_step)
+    s = sub.add_parser("kernel", help="one kernel in isolation")
+    s.add_argument("--ncu", metavar="NAME", help="also read ncu's report on kernels matching NAME")
+    s.add_argument("command", nargs=argparse.REMAINDER)
+    s.set_defaults(func=cmd_kernel)
+    s = sub.add_parser("sample", help="the once-a-second sampler; the harness starts it")
+    s.add_argument("--every", type=float, default=1.0)
+    s.add_argument("--forever", action="store_true", help="do not stop with the parent process")
+    s.add_argument("--parent", type=int, default=0, help="the pid it ends with (the harness passes $$); default: its parent")
+    s.set_defaults(func=cmd_sample)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,21 @@
+name = "Qwen3.8-Flash-Next-AWQ-INT4"
+hf_repo = "cyankiwi/Qwen3.8-Flash-Next-AWQ-INT4"
+revision = "5d89a6dd0c7d081c99424de02b2dcf0262426a59"     # 188.3 GB, not gated
+path = "/models/Qwen3.8-Flash-Next-AWQ-INT4"
+# Qwen3.8-Flash-Next with its linear layers quantized to 4-bit integers (activation-aware, group size 32, asymmetric,
+# compressed-tensors pack-quantized), the vision tower and the 51B n-gram embedding left unquantized; SGLang reads
+# the scheme from the checkpoint's quantization_config. 125B parameters with 6B active (512 experts, 10 routed + 1
+# shared), Gated DeltaNet with Qwen Sparse Attention, and one MTP layer, which --speculative-algorithm NEXTN drafts from.
+
+# The customer's own launch flags, apart from the three the contract fixes: --model-path, --host and --port (the
+# contract is 127.0.0.1:8000; theirs was 0.0.0.0:30000). --enable-cache-report is added because the traffic scores
+# cached input separately and the metric comes from usage.cached_tokens. One flag differs from the customer's command:
+# --mamba-ssm-dtype float32 (the model's own config) for their bfloat16. On Hopper, FlashInfer's Gated DeltaNet verify
+# kernel needs a float32 recurrent state (its bfloat16-state kernel is Blackwell-only), and with a bfloat16 state the
+# server stops at startup.
+reference_args = """--enable-cache-report \
+--tp 2 --ep 2 --mem-fraction-static 0.85 --chunked-prefill-size 8192 \
+--linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer \
+--mamba-ssm-dtype float32 --kv-cache-dtype fp8_e4m3 --qsa-indexer-dtype fp8_e4m3 \
+--reasoning-parser auto --tool-call-parser auto \
+--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4"""

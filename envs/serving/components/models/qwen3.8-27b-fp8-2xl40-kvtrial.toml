@@ -1,0 +1,25 @@
+name = "Qwen3.8-27B-FP8"
+hf_repo = "Qwen/Qwen3.8-27B-FP8"
+revision = "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"     # 30.9 GB, not gated
+path = "/models/Qwen3.8-27B-FP8"
+
+# DFLASH speculative decoding with the same draft the BF16 task serves (3.8 GB).
+draft_hf_repo = "incoai/Qwen3.8-27B-DFlash2"
+draft_revision = "015e795645c74b1a0eeef3b570031fb62e769bc5"
+draft_path = "/models/Qwen3.8-27B-DFlash2"
+
+# The customer's own launch flags, apart from the three the contract fixes (--model-path, --host, --port: the
+# contract is 127.0.0.1:8000; theirs was 0.0.0.0:30000) and the draft's path, which is where the image puts it.
+# --enable-cache-report is added because the traffic scores cached input separately and the metric comes from
+# usage.cached_tokens. Precision is untouched: FP8 weights, fp8_e4m3 KV, float32 mamba SSM state.
+#
+# The dual L40 reference uses TP=2, FP8 KV, a 262144-token context, and DFLASH.
+# --reasoning-parser / --tool-call-parser do nothing for the scored traffic, which posts /v1/completions
+# with token ids; they are kept because they are part of what the customer runs, and math500 may use chat.
+reference_args = """--tp-size 2 --trust-remote-code --enable-cache-report \
+--kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.80 --attention-backend flashinfer \
+--chunked-prefill-size 4096 --max-prefill-tokens 8192 --disable-prefill-cuda-graph --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+--mamba-full-memory-ratio 2 --max-running-requests 4 --context-length 262144 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype float32 \
+--speculative-algorithm DFLASH --speculative-draft-model-path /models/Qwen3.8-27B-DFlash2 \
+--speculative-num-draft-tokens 8"""
+reference_env = { SGLANG_JIT_DEEPGEMM_FAST_WARMUP = "1" }

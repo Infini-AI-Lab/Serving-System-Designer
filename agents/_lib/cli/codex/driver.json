@@ -1,0 +1,46 @@
+{
+  "name": "codex",
+  "label": "Codex CLI",
+  "process": "codex",
+  "config": {
+    "codex_version": "0.164.0",
+    "context_window": 872000
+  },
+  "home": {"var": "CODEX_HOME", "path": "$AGENT_LOGS/codex"},
+  "roots": [
+    {"path": "{home}"}
+  ],
+  "always_on": {"file": "AGENTS.md", "name": "`AGENTS.md`"},
+  "subagents": {"dir": "agents", "convert": "subagent.py", "ext": ".toml"},
+  "hooks": {"file": "{home}/hooks.json", "main_only": true},
+  "key_env": "AGENT_API_KEY",
+  "preflight": {"path": "/v1/responses", "shape": "responses"},
+  "process_safety": [
+    ["`claude -p --output-format stream-json …`", "`codex exec --json`"],
+    ["`claude`", "`codex`"]
+  ],
+  "preface": "preface.md",
+  "skill_names": null,
+  "capabilities": {
+    "subagent_events": true,
+    "reattaches_skills": true,
+    "hook_notes_native": false,
+    "compacts_silently": false,
+    "backgrounds_commands": false
+  },
+  "vocab": {
+    "skills_dir": "{root}/skills/",
+    "records_dir": "{root}/records/",
+    "skills_intro": "Your context lists each skill with its description. Open one by reading its SKILL.md; the companion pages\nbelow ({companions}) are plain files beside it.",
+    "subagent_call": "Agent(subagent_type=\"{name}\", run_in_background=true, description=\"{description}\", prompt=\"{prompt}\")",
+    "subagent_ask": "Agent(subagent_type=\"{name}\", prompt=\"{prompt}\")",
+    "job_wait": "read the job's output when its notice comes"
+  },
+  "notes": {
+    "config.codex_version": "npm @openai/codex; harness.toml or runner --set codex_version=... overrides it",
+    "config.context_window": "Codex's model_context_window: sets the model's full 872k context limit rather than relying on Codex's smaller built-in default (500k nominal, ~475k usable)",
+    "hooks": "Codex runs hooks on its subagent threads too, so they go through main_only.py; the hook file uses Claude Code's schema, which Codex reads natively",
+    "vocab": "subagent_call, subagent_ask and job_wait use Claude Code's wording",
+    "capabilities": "AGENTS.md remains in persistent context across compactions (project_doc_max_bytes 262144)"
+  }
+}

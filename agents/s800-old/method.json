@@ -1,0 +1,42 @@
+{
+  "method": {"id": "s800-old", "version": "2026-11-07"},
+  "about": "What S800 installs, read by agents/_lib/cli (install_method.py, render.py, cli.py) for whichever CLI runs it. The keys follow hermit's exports (context, skills, agents, hooks, tools); the rest is S800's own. `adapter` is the Hermit adapter (agents/s800-old/adapter): everything of S800 a learner may change, in one directory under its ADAPTER.md. Its skill pages, its codebook and its role pages are S800's own and are always installed (with the tools of `skills` and the roles of `subagents`). What exists only for the self-improving stream (`when_on`) is installed only when run.sh has it on (the environment variable `env` is 1): with the stream off the agent gets plain S800. Nothing here names a CLI: where a page's wording differs by CLI it holds {{cli:KEY}}, resolved from `vocab` below (a clause stated only on a CLI with or without a capability) or from the driver's own vocabulary.",
+  "clis": ["claude-code", "codex", "deepseek"],
+  "default_cli": "claude-code",
+  "context": "CLAUDE.md",
+  "adapter": {"dir": "adapter", "env": "S800_ADAPTER",
+              "when_on": ["ADAPTER.md", "skills/serving-plan/horizon.md", "skills/serving-plan/tunables.toml", "skills/serving-plan/policy.toml"]},
+  "skills": ["skills", "adapter/skills"],
+  "external_skills": {"env": "KDA_SKILLS_DIR", "default": "/opt/kda-skills"},
+  "skill_names": ["ncu-report-skill", "KernelWiki"],
+  "agents": {"dir": "subagents", "more": ["adapter/agents"], "off": "subagents_off"},
+  "overlay": "learned",
+  "tools": ["serving-plan/explore", "serving-measurement/roofline", "serving-fundamentals/machine",
+            "serving-fundamentals/workload.py", "serving-measurement/profile-traffic", "serving-kernels/kbench",
+            "serving-measurement/echo-check", "serving-measurement/parity-check", "serving-measurement/wait-for",
+            "serving-measurement/sweep", "serving-plan/simulate"],
+  "bin": ["bin/prsearch", "bin/refs"],
+  "hooks": {"program": "hooks.py", "subagent_tool_use": true},
+  "memory_trace": "skills/serving-plan",
+  "preface": {
+    "words": {
+      "texts": "The S800 documents",
+      "texts_noun": "documents",
+      "subagent_examples": "`kda` or `sglang-engineer`",
+      "pr_search": "`prsearch`",
+      "long_commands": true
+    },
+    "notes": [
+      {"file": "preface/harness-notes.md", "unless": "hook_notes_native"},
+      {"file": "preface/context-window.md", "if": "compacts_silently"},
+      {"file": "preface/after-compaction.md", "if": "compacts_silently"}
+    ]
+  },
+  "vocab": {
+    "background_job": {"if": "backgrounds_commands", "text": "; on {{cli:process}}, as a background job"},
+    "subagent_reports": {"unless": "subagent_events", "text": " (on {{cli:process}} each files its own; nothing is filed for it)"},
+    "job_places": {"if": "job_slots", "text": " On {{cli:process}} the session has {{cli:job_slots}} job places and\n  up to three builders each hold an `explore gpu --wait` job: free a job ({{cli:job_kill}}) as soon as you are done with it."},
+    "report_filing": {"unless": "subagent_events", "text": " On {{cli:process}} nothing is filed for you: end by running `explore report --by {by}` with your report on stdin."},
+    "report_filed": {"if": "subagent_events", "text": "Your report is filed for you.", "else": "On {{cli:process}} nothing is filed for you: end by running `explore report --by {by}` with your report on stdin."}
+  }
+}

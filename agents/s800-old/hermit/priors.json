@@ -1,0 +1,256 @@
+{
+ "about": "Aggregates of the dev runs of recorded engagements (26 engagements, 187 hours): no task, model, seed or run is named, and no grader result is in it.",
+ "window_min": 19.5,
+ "gpu_share": 0.8,
+ "crash": 0.05,
+ "mix": {
+  "candidate": 0.26,
+  "harvest": 0.08,
+  "flat": 0.19,
+  "check": 0.3,
+  "sprint": 0.11
+ },
+ "first_step": {
+  "gain_deciles": [
+   0.189,
+   0.215,
+   0.322,
+   0.356,
+   0.391,
+   0.445,
+   0.513,
+   0.554,
+   0.687,
+   0.689,
+   1.167
+  ],
+  "at_min": 37
+ },
+ "gain_deciles": {
+  "engine_first_main": [
+   -0.247,
+   -0.203,
+   -0.055,
+   -0.029,
+   -0.014,
+   -0.007,
+   0.005,
+   0.057,
+   0.129,
+   0.186,
+   1.167
+  ],
+  "engine_first_builder": [
+   -0.212,
+   -0.149,
+   -0.134,
+   -0.082,
+   -0.061,
+   -0.005,
+   -0.004,
+   0.033,
+   0.046,
+   0.154,
+   0.231
+  ],
+  "engine_again": [
+   -0.668,
+   -0.096,
+   -0.096,
+   -0.075,
+   -0.019,
+   0.007,
+   0.007,
+   0.022,
+   0.119,
+   0.119,
+   0.174
+  ],
+  "harvest": [
+   -0.176,
+   -0.12,
+   -0.11,
+   -0.08,
+   -0.035,
+   0.011,
+   0.021,
+   0.025,
+   0.073,
+   0.109,
+   0.504
+  ],
+  "flat": [
+   -0.368,
+   -0.114,
+   -0.073,
+   -0.045,
+   -0.019,
+   -0.011,
+   -0.006,
+   0.005,
+   0.049,
+   0.095,
+   0.221
+  ],
+  "sprint": [
+   -0.774,
+   -0.406,
+   -0.167,
+   -0.041,
+   -0.018,
+   0.189,
+   0.322,
+   0.393,
+   0.446,
+   0.579,
+   0.689
+  ]
+ },
+ "n": {
+  "engine_first_main": 23,
+  "engine_first_builder": 16,
+  "engine_again": 8,
+  "harvest": 17,
+  "flat": 41,
+  "sprint": 24,
+  "check": 34
+ },
+ "engine_first_an_hour": {
+  "main": 0.242,
+  "builder": 0.168
+ },
+ "first_engine_min": 68,
+ "designs": 10,
+ "builder": {
+  "deliver": 0.81,
+  "minutes_quartiles": [
+   11,
+   20,
+   44
+  ],
+  "window": 0.51,
+  "window_wait_min": 38,
+  "an_engagement": 2.9
+ },
+ "race": {
+  "stop_loser": 0.78,
+  "stop_flat": 0.16,
+  "stop_winner": 0.05,
+  "share_saved": 0.5,
+  "from": "105 recorded runs raced against the best on their seed and window"
+ },
+ "agent": {
+  "waiting_nobody_building": 0.6,
+  "best": 0.27,
+  "from": "five 4-hour engagements"
+ },
+ "speedup": {
+  "end_median": 1.73,
+  "half_median": 1.67
+ },
+ "by_order": {
+  "about": "A new design's first window on a changed engine, on the search's own seed and window, by how many designs had run before it (26 recorded engagements, 187 hours; 37 such runs): the first set a new best 9 times in 15, the second 5 in 10, the third 2 in 6, the fourth and later 0 in 6.",
+  "deciles": {
+   "1": [
+    -0.164,
+    -0.138,
+    -0.029,
+    -0.006,
+    0.023,
+    0.046,
+    0.057,
+    0.077,
+    0.186,
+    0.445,
+    1.167
+   ],
+   "2": [
+    -0.212,
+    -0.202,
+    -0.082,
+    -0.064,
+    0.005,
+    0.033,
+    0.033,
+    0.048,
+    0.094,
+    0.154,
+    0.19
+   ],
+   "3": [
+    -0.055,
+    -0.016,
+    -0.016,
+    -0.014,
+    -0.014,
+    -0.004,
+    -0.004,
+    0.142,
+    0.142,
+    0.311,
+    0.311
+   ],
+   "4": [
+    -0.332,
+    -0.055,
+    -0.055,
+    -0.008,
+    -0.008,
+    -0.007,
+    -0.007,
+    -0.005,
+    -0.005,
+    0.004,
+    0.004
+   ]
+  },
+  "n": {
+   "1": 15,
+   "2": 10,
+   "3": 6,
+   "4": 6
+  }
+ },
+ "again": {
+  "about": "A second or later run of a design. On the search's own seed and window there are 4 on record, 2 of which set a new best; counting every seed against its own best, 9 of 22 (third runs 2 of 5). The sizes are the 22's; the count behind the share is the 4's, so an engagement's own second runs move it quickly.",
+  "deciles": [
+   -0.2,
+   -0.096,
+   -0.075,
+   -0.023,
+   -0.008,
+   0.007,
+   0.022,
+   0.028,
+   0.077,
+   0.119,
+   0.315
+  ],
+  "n": 4,
+  "rerun_share": 0.15,
+  "paying_part": 0.59
+ },
+ "other_seed": {
+  "about": "The same system at the same load on another dev seed (45 pairs): it passed its gate every time; its SLO held in 21 of the 35 that met it on the first seed.",
+  "gate": 1.0,
+  "slo_kept": 0.6
+ },
+ "flat_fade": 0.5,
+ "stall": {
+  "about": "Tuning an engine that did not change runs out: each such window since the last kept engine change pays half as often as the one before. With it a played engagement of 10 to 12 hours sets its last new best at about 0.4 of its time. The recorded ones of 6 hours and more stalled sooner (a median 0.07, quartiles 0.03 to 0.39; 118 of 175 recorded hours came after the last best), so the frozen harness played here does somewhat better than the record's.",
+  "last_best_share": {
+   "under_6h": 0.81,
+   "from_6h": 0.07,
+   "from_6h_quartiles": [
+    0.03,
+    0.39
+   ]
+  }
+ },
+ "designer": {
+  "about": "Designer sessions started by the self-improving process, in CPU-only probes on a recorded engagement's workspace (no GPU). Three have run, of 46, 35 and 42 minutes; about nine tenths of each one's output was the model's own reasoning. Since a candidate becomes a design when it is filed, the two sessions under that rule gave their first design at 24 and 36 minutes and their second at 33 and 40. A search session before the designer (10 minutes) made it search from its ninth minute and rest its first candidate on an upstream change with a measured gain, and did not shorten it. In the first probe the two builders started on the designs both delivered a patch, after 29 and 41 minutes.",
+  "minutes": 36.5,
+  "n": 2,
+  "designs": 2
+ }
+}

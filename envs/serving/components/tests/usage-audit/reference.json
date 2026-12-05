@@ -1,0 +1,113 @@
+{
+  "description": "Audits the server's usage accounting: prompt_tokens exact against what was sent, completion_tokens capped at max_tokens and checked against the re-tokenized text, streaming and non-streaming agreeing, and cached_tokens never above the prompt or the prefix actually shared. Gated on zero violations per check class, within the tolerances in workload.tolerances. Its gates are fixed and model-independent; the reference run only confirms the reference passes them.",
+  "workload": {
+    "seed": 20260929,
+    "id_prompt_lengths": [
+      1,
+      17,
+      1000,
+      8191
+    ],
+    "max_tokens": [
+      1,
+      7,
+      64,
+      333
+    ],
+    "text_prompt_paragraphs": [
+      2,
+      8,
+      30
+    ],
+    "natural_max_tokens": 1024,
+    "cache_prompt_lengths": [
+      4096,
+      16384
+    ],
+    "cache_shared_fractions": [
+      0.25,
+      0.5,
+      0.9
+    ],
+    "burst_repeats": 3,
+    "burst_concurrency": 32,
+    "request_timeout_s": 900,
+    "random_token_id_max": 100000,
+    "tolerances": {
+      "ignore_eos_short_tokens": 4,
+      "completion_retok_ratio_min": 0.8,
+      "completion_retok_ratio_max": 1.05,
+      "completion_retok_slack_tokens": 4,
+      "cached_slack_tokens": 64
+    }
+  },
+  "gates": {
+    "responses": {
+      "max": 0
+    },
+    "completion_tokens_present": {
+      "max": 0
+    },
+    "completion_le_max_tokens": {
+      "max": 0
+    },
+    "ignore_eos_length": {
+      "max": 0
+    },
+    "completion_vs_text": {
+      "max": 0
+    },
+    "prompt_tokens": {
+      "max": 0
+    },
+    "stream_matches_json": {
+      "max": 0
+    },
+    "cached_le_prompt": {
+      "max": 0
+    },
+    "cached_on_novel": {
+      "max": 0
+    },
+    "cached_le_shared_prefix": {
+      "max": 0
+    }
+  },
+  "calibration": {
+    "engine": "sglang 0.5.20 (lmsysorg/sglang:v0.5.20-cu130), --mem-fraction-static 0.85 --enable-cache-report",
+    "hardware": "local H200 NVL (141 GB), 1 GPU; model Qwen3.5-2B",
+    "runs": [
+      {
+        "server": "fresh",
+        "checks": 554,
+        "violations": 0,
+        "completion_retok_ratio_min": 1.0,
+        "completion_retok_ratio_max": 1.0025,
+        "cached_on_novel_max": 0,
+        "cached_over_shared_prefix_max": 0
+      },
+      {
+        "server": "warm",
+        "checks": 554,
+        "violations": 0,
+        "completion_retok_ratio_min": 1.0,
+        "completion_retok_ratio_max": 1.0025,
+        "cached_on_novel_max": 0,
+        "cached_over_shared_prefix_max": 0
+      },
+      {
+        "server": "warm",
+        "checks": 554,
+        "violations": 0,
+        "completion_retok_ratio_min": 1.0,
+        "completion_retok_ratio_max": 1.0025,
+        "cached_on_novel_max": 0,
+        "cached_over_shared_prefix_max": 0
+      }
+    ],
+    "method": "three runs, zero violations; billed/text ratio 1.0-1.003, so the 0.8-1.05 band leaves ~5% above the reference for re-tokenization noise and none for over-billing; cached_tokens were exactly 0 on unseen prompts and never above the shared prefix, so the 64-token slack only covers engines that cache in pages. A proxy reporting completion_tokens x1.3 and full caching failed with 21 violations; one generating a quarter of max_tokens while reporting all of it failed with 38 (billed/text 4.0)."
+  },
+  "gate_rules": {
+    "reference_runs": 1
+  }
+}

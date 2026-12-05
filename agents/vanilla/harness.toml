@@ -1,0 +1,33 @@
+name = "vanilla"
+description = "The baseline: the model in the same CLI S800 runs it on (Claude Code for Claude, dsh for DeepSeek), given the engagement's goal and rules as facts and nothing else: no method, no skills, no subagents, no planner, no gates."
+
+# What differs from agents/s800-old is the method and only the method. The same drivers (agents/_lib/cli/<harness>/: CLI
+# version, settings, tools, web search, context window), model routing, effort, budget, retry and resume policy, sandbox
+# and grading. The brief is the facts brief (envs/serving/templates/instruction_facts.md): the same goal, income formula,
+# SLO, tests, anti-hacking rules, machine, deliverables and process safety as S800's standard brief, with the coaching
+# left out. The runner uses `brief` below unless --brief says otherwise.
+brief = "facts"
+
+[config]                                  # defaults; override with runner --set key=value
+harness = "claude-code"                   # the CLI: claude-code (Claude models) | deepseek (dsh, DeepSeek models)
+resume_after_finish = true                # as agents/s800-old: a finish with time left is set aside, and the session resumed
+model = "accounts/fireworks/models/glm-5p3"
+base_url = "https://api.fireworks.ai/inference"   # Claude Code appends /v1/messages
+effort = "max"                            # low | medium | high | xhigh | max
+max_budget_usd = 0                        # enforced by claude-code only, as for agents/s800-old
+min_start_credit_usd = 15                 # as agents/s800-old (runner/credit.py)
+max_retries = 0                           # as agents/s800-old: retry until the deadline
+price_usd_per_mtok = []
+notes_wait_s = 1200                       # Stop hook: how long to wait for running work before saying the time left
+
+[secrets]                                 # as agents/s800-old
+AGENT_API_KEY = [
+    # Claude models on Claude Code: an explicit AGENT_API_KEY wins; else this server's own Claude Code login (runner/claude_login.py).
+    { match_base_url = "api.anthropic.com", env = "AGENT_API_KEY", claude_login = "~/.claude/.credentials.json" },
+    # GPT models on the Codex CLI with a ChatGPT account: this server's own Codex login (runner/codex_login.py). Named by
+    # its endpoint: --set harness=codex --set base_url=https://chatgpt.com/backend-api/codex --set model=gpt-6.1-terra
+    { match_base_url = "chatgpt.com", codex_login = "~/.codex/auth.json" },
+    { match_base_url = "openrouter.ai", env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+    { match_base_url = "fireworks.ai",  env = "FIREWORKS_API_KEY",  file = "~/.fireworks_api_key" },
+    { env = "AGENT_API_KEY" },
+]

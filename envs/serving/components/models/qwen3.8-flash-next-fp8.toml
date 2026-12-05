@@ -1,0 +1,16 @@
+name = "Qwen3.8-Flash-Next-FP8"
+hf_repo = "Qwen/Qwen3.8-Flash-Next-FP8"
+revision = "236dfdf285828023ca3bcd3f37366c58a3469b13"     # 185.6 GB, not gated
+path = "/models/Qwen3.8-Flash-Next-FP8"
+# A hybrid MoE (48 layers, every 4th full attention, the rest linear attention; 512 experts, 10 active) with one
+# MTP layer, which is what --speculative-algorithm NEXTN drafts from: no separate draft model.
+
+# The customer's own launch flags, apart from the three the contract fixes: --model-path, --host and --port (the
+# contract is 127.0.0.1:8000; theirs was 0.0.0.0:30000). --enable-cache-report is added because the traffic
+# scores cached input separately and the metric comes from usage.cached_tokens.
+reference_args = """--trust-remote-code --enable-cache-report \
+--tp 4 --ep 4 --mem-fraction-static 0.85 --chunked-prefill-size 8192 \
+--linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer --linear-attn-verify-backend triton \
+--mamba-ssm-dtype bfloat16 \
+--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+--reasoning-parser auto"""

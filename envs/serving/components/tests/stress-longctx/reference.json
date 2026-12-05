@@ -1,0 +1,31 @@
+{
+  "description": "Many long-context requests within a short window; gated on the accuracy of a dedicated RULER-style retrieval set inside the burst, and on every request completing. The gates are derived at runtime from the reference system (calibrate.py over `gate_rules.reference_runs` runs with REFERENCE_RUN=1); nothing here is specific to a model.",
+  "workload": {
+    "seed": 20260914,
+    "documents_tokens": [
+      16384,
+      16384,
+      32768,
+      32768,
+      32768,
+      65536,
+      65536,
+      65536
+    ],
+    "probes_per_document": 8,
+    "near_duplicate_pairs_per_document": 3,
+    "background_per_document": 12,
+    "arrival_window_s": 30,
+    "max_tokens": 512,
+    "background_min_output_tokens": 500,
+    "request_timeout_s": 3000
+  },
+  "gates": {},
+  "gate_rules": {
+    "reference_runs": 1,
+    "probe_allowance": 0.03,
+    "probe_accuracy_cap": 0.95,
+    "short_band_default": 0.9,
+    "short_band_margin": 0.05
+  }
+}

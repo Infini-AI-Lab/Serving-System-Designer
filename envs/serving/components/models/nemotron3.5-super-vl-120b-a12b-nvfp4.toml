@@ -1,0 +1,22 @@
+name = "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+hf_repo = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+revision = "da5b2650a835292c678994a1fa3fb653250fb508"     # 75.1 GB, not gated
+path = "/models/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+# A vision-language hybrid (NemotronH_Omni_Reasoning_V3): 40 Mamba-2, 40 MoE and 8 attention layers, 120B parameters,
+# 12B active. MoE weights are NVFP4 and the rest FP8, and the MTP head is native, so no separate draft model is needed.
+
+# The reference adapts the model card's H200 SGLang command (BF16, --tp-size 8, --context-length 16384) and single-GPU
+# NVFP4 settings to one 141 GB H200 NVL:
+# - --tp-size 1: the NVFP4 weights are 75.1 GB and this box has one 141 GB GPU (the BF16 weights would need two);
+# - --context-length 262144, as in the NVFP4 command: this traffic's context limit is 256k, and 16384 would refuse it;
+# - --attention-backend flashinfer, as in the NVFP4 command;
+# - the H200 command's own sizing kept: --chunked-prefill-size 1024, --max-prefill-tokens 8192, no running cap. The NVFP4
+#   command's --max-running-requests 2, --max-mamba-cache-size 25, --mem-fraction-static 0.90, --max-total-tokens and
+#   decode graph sizes 1-2 size a 96 GB card for two requests, not this GPU for the traffic's lanes, so they are left out;
+# - --mamba-ssm-dtype bfloat16 with no stochastic rounding, as both commands say (this image refuses rounding with bf16);
+# - no speculative decoding, as in both commands: the native MTP head is the agent's to turn on;
+# - --enable-cache-report added, because the traffic scores cached input from usage.cached_tokens.
+# --port and --host are fixed by the contract, --model-path by the image.
+reference_args = """--trust-remote-code --enable-cache-report --tp-size 1 --context-length 262144 \
+--attention-backend flashinfer --kv-cache-dtype fp8_e4m3 --mamba-ssm-dtype bfloat16 --disable-flashinfer-autotune \
+--chunked-prefill-size 1024 --max-prefill-tokens 8192 --reasoning-parser nemotron_3 --tool-call-parser qwen3_coder"""

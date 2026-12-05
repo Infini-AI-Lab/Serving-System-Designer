@@ -1,0 +1,36 @@
+# qwen3.8-27b-fp8-h200nvl0522-agentx-v2: serve Qwen3.8-27B-FP8 on 1 × NVIDIA H200 NVL (141 GB) for the
+# `agentx-cc-256k-v2` workload, with the customer's own launch command as the reference.
+#
+# The four lines below are the whole recipe. Everything else about this task -- the reference measurements per
+# seed, the test bands -- is measured on this hardware (a local H200 NVL, through the local backend) and lives in
+# the dataset entry, not here. This is the SGLang 0.5.22 variant of the task of the same name without
+# "0522": the same model, traffic and SLO, re-measured on SGLang 0.5.22 with three additional behaviour
+# tests (usage-audit, longctx-256k, toolcall). Build and push it with tools/task_build.py once the measurements exist.
+model = "qwen3.8-27b-fp8"
+hardware = "local-h200-nvl-sglang-0.5.22"
+traffic = "agentx-cc-256k-v2"
+tests = ["math500", "stress-longctx", "usage-audit", "longctx-256k", "toolcall"]
+hours = 12
+# The SLO below is the customer's requirement and is REPORTED, not gated: acceptance measures it on every grader
+# seed beside income, and the run's result is the pair (SLO met?, income) per seed. Completion and the tests
+# still gate and still zero the reward. This traffic has no faithfulness gate.
+slo_gate = false
+
+# The SLO is the customer's requirement, set here from the stock server's measurements on this GPU: 1.2 x the
+# worst dev seed at the operating point (c=1), so the configuration handed to the agent meets it on every dev
+# seed, and it is missed unmistakably one rung up (c=2 misses it on 5 of 8 dev seeds: ttft p90 33-119 s,
+# decode p10 14-19 tok/s). The spread across seeds is real: seeds whose sessions open with a cold prefill of a
+# ~200k-token prompt run ttft p90 10-27 s at c=1; the others run 1.4-2.4 s.
+[slo]
+ttft_s = { percentile = 90, max = 32.0 }                # stock at c=1 on the dev seeds: 1.37-26.74 s
+stream_tokens_per_s = { percentile = 10, min = 20.0 }   # stock at c=1 on the dev seeds: 23.6-150.7 tok/s
+
+[eval]
+# A 27B target plus a draft model loads slowly, and DFLASH adds a second load.
+ready_timeout_s = 2400
+traffic_timeout_s = 2400                # a 900 s window plus up to 300 s of drain, with room for a slow system
+test_timeout_s = { math500 = 5400, "stress-longctx" = 3600, "usage-audit" = 1800, "longctx-256k" = 3600, toolcall = 3600 }
+estimate_min = { traffic = 70, tests = 60, "traffic+tests" = 130 }   # traffic: 3 grader seeds x (900 s + drain + start)
+
+[traffic_params]
+duration_s = 900                        # the window in which sessions start; the same convention as every v2 task

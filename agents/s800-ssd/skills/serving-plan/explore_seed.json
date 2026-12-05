@@ -1,0 +1,142 @@
+[
+  {
+    "models": ["*"],
+    "title": "Reproduce the baseline",
+    "layer": "config",
+    "first": true,
+    "gain": [0, 0],
+    "basis": "Every other number in the design manager is compared with it.",
+    "next": "Start the reference launch command and run the traffic at the reference load, full length, on one seed."
+  },
+  {
+    "models": ["*"],
+    "title": "Config tuning: launch flags, memory split, load",
+    "layer": "config",
+    "gain": [20, 150],
+    "basis": "The stock engine's own levers, and the load. On a new model, GPU or traffic they pay first and most (the memory split, the attention backend, a host cache tier, the load), and each levels off within a few runs; past that, income comes from changing the system. It changes no part of the system, so it is a sprint, not the work.",
+    "next": "Right after the baseline, one `sweep` of at most six variants, unattended: read what the engine chose with `machine`, then the memory split, the attention backend, the cache and host tier, and the load doubled until income or the SLO breaks. Later, one load step after each kept engine change. It tests no design above config."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "Behaviour-safe mixed chunk",
+    "layer": "scheduler",
+    "match": "mixed-chunk",
+    "gain": [5, 15],
+    "gap": "decode",
+    "basis": "Paired on dev seeds 7, 3 and 8 in one earlier engagement: +3.9%, +8.0%, +18.8%. About -3% on one seed in another configuration, so the prize depends on the configuration.",
+    "stopped": "--enable-mixed-chunk moved math500 output length to 1327-1330 against a floor of 1331 (1428-1495 without it), and stress-longctx flaked on a logit flip as batch composition varied.",
+    "next": "Find why batch composition moves the logits and patch the mixed-chunk path so it does not: compare the same prompts at batch 1 and 2 on the first 50 math500 prompts, then run the patched engine on three paired seeds. The existing flag is only a probe, recorded as config tuning. The patch has to restore the output distribution, not just clear the floor."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "Keep prefixes on heavy seeds: host-DRAM tier",
+    "layer": "cache",
+    "match": "hierarchical|hicache",
+    "gain": [5, 25],
+    "gap": "thrash",
+    "basis": "Dev seeds 2 and 5 thrash at cache hit 0.61-0.65 against 0.83-0.94 on the others, and earn about half.",
+    "stopped": "One engagement closed all of this after one seed at one load. Another called the thrash unfixable without ever opening serving-cache.",
+    "next": "Read serving-cache, then change the engine: a patch that decides which prefixes move to and return from the host tier for in-flight sessions, tested on the heaviest dev seed and two others at your load. Turning the stock flag on is a probe, recorded as config tuning, and does not test this design."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "Cold-burst admission control",
+    "layer": "scheduler",
+    "gain": [5, 20],
+    "gap": "cold_prefill",
+    "basis": "Concurrency 6 earned 29% more than 8 on heavy seed 2 and 9% less on light seed 4, so no fixed load fits both. A policy that admits by prefill capacity could take the better of each.",
+    "stopped": "Never built. --schedule-policy lpm lost 7%, but that is a stock flag, not a policy for cold giants.",
+    "next": "Cap concurrent cold prefills by a token budget in the scheduler, and let warm requests overtake. Test on seeds 2 and 4."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "Session-aware eviction",
+    "layer": "cache",
+    "gain": [3, 15],
+    "gap": "thrash",
+    "basis": "In one window 28 requests re-prefilled over 30k tokens each, 36% of all re-prefill work. A session touches 0.4-0.8M tokens against a 1.64M pool shared by 8 lanes.",
+    "stopped": "Never built.",
+    "next": "Protect the prefixes of in-flight sessions from eviction, and compare re-prefilled tokens in `explore map` on seed 2."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "State checkpoints at fork points",
+    "layer": "engine",
+    "gain": [3, 8],
+    "gap": "cold_prefill",
+    "basis": "Forks restart from the nearest state checkpoint, a tax of about 17% of the window. A flag proxy gave +3.4% twice.",
+    "stopped": "Rejected by reasoning as 'mostly irreducible' and never prototyped.",
+    "next": "Mint Mamba state at the fork token in the prefill path for one request shape, then measure cold-prefill share."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "Merge the per-layer epilogue swarm",
+    "layer": "kernel",
+    "gain": [2, 8],
+    "gap": "decode",
+    "basis": "Decode step is 27 ms against a 12 ms bandwidth floor. Of 1,789 kernel launches per step, about 1,300 move under 1 GB between them. GDN epilogue 3.5 ms, glue 3.7 ms.",
+    "stopped": "Priced at 'days of work' on paper and never tested.",
+    "next": "Fuse the epilogue for one layer type and measure step time at batch 6."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "Split-K verify attention kernel",
+    "layer": "kernel",
+    "gain": [0, 10],
+    "gap": "decode",
+    "basis": "One engagement measured extend attention at 11-20% of peak bandwidth at 150k context, another at 63%. The two are unreconciled.",
+    "stopped": "Named as the next real gain and never started.",
+    "next": "Reconcile first: measure attention bandwidth at 90k and 150k context on your configuration."
+  },
+  {
+    "models": ["Qwen3.8-27B"],
+    "title": "Decode-step megakernel",
+    "layer": "architecture",
+    "gain": [5, 40],
+    "gap": "decode",
+    "basis": "Decode at its floor would be worth about 1.4× income, and generation is about 70% of request time. On another model a megakernel was estimated 'toward ~2×', but never measured.",
+    "stopped": "Never attempted.",
+    "next": "Prototype one batched path through two adjacent layers and measure step time before committing to more."
+  },
+  {
+    "models": ["Qwen3.6-35B"],
+    "title": "Cold-burst admission policy",
+    "layer": "scheduler",
+    "gain": [5, 20],
+    "gap": "cold_prefill",
+    "basis": "About 2C requests arrive in the first second with about 2M tokens of unique cold context, and that queue is the whole TTFT p90 story. c=16 earned 5% more than c=14 on seed 2 ($69.07 against $65.79) and missed only the decode p10.",
+    "stopped": "Named as the next real work and never built. --schedule-policy lpm was rejected, but that is a flag, not this policy.",
+    "next": "Admit cold requests at target TTFT × prefill throughput and let warm requests overtake a cold giant. Test c=16 on seed 2."
+  },
+  {
+    "models": ["Qwen3.6-35B"],
+    "title": "Second stable state under load",
+    "layer": "scheduler",
+    "gain": [2, 15],
+    "gap": "cold_prefill",
+    "basis": "One repeat of a good load collapsed from $57 to $29.96: 35 running requests, pool at 0.99, 1730 fully cold prefills. A 16-request cap stopped it in the runs tried, at about 1 run in 15, and the cause is unproven.",
+    "stopped": "Fixed with a flag late in the run; its cause was never established.",
+    "next": "Repeat a loaded configuration without the cap, watching running requests and pool usage, until the collapse reproduces."
+  },
+  {
+    "models": ["Qwen3.6-35B"],
+    "title": "Grouped-GEMM schedule for expert streaming",
+    "layer": "kernel",
+    "gain": [3, 10],
+    "gap": "decode",
+    "basis": "Routed-expert streaming is 60-70% of a decode step's bytes and the expert set is dense at this traffic's batch sizes. A tuned fused-MoE config was 1.56× in isolation but only 2-3% in traffic, so test in traffic early.",
+    "stopped": "Named and never started.",
+    "next": "A better schedule for the exact (M, 256 experts, top-8) shape, tried in traffic after one layer, not after all of them."
+  },
+  {
+    "models": ["Qwen3.6-35B"],
+    "title": "Pruned draft-head vocabulary",
+    "layer": "speculative",
+    "match": "speculative-token-map",
+    "gain": [1, 3],
+    "gap": "decode",
+    "basis": "A pruned draft vocabulary is exact for greedy decoding because the target still verifies over the full vocabulary; estimated at about 3%.",
+    "stopped": "Named and never tried.",
+    "next": "Patch the draft path to build its token map from the traffic's output vocabulary, check the verifier still runs over the full vocabulary, then measure accept length and decode p10 on three paired seeds. Passing the stock --speculative-token-map is only a probe, recorded as config tuning."
+  }
+]

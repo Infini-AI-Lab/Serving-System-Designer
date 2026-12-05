@@ -1,0 +1,36 @@
+{
+  "method": {
+    "id": "vanilla",
+    "version": "2026-11-10"
+  },
+  "about": "The baseline arm: nothing is installed beyond the CLI itself. The always-on text is the CLI's own tool names (its driver's preface), two facts about the harness, a pointer to the brief, and the environment's context file. No skills, no subagents, no tools, no learned layer, no method words.",
+  "clis": [
+    "claude-code",
+    "deepseek"
+  ],
+  "default_cli": "claude-code",
+  "context": "CLAUDE.md",
+  "skills": [],
+  "hooks": {
+    "program": "hooks.py",
+    "subagent_tool_use": false
+  },
+  "preface": {
+    "words": {
+      "texts": "These notes",
+      "texts_noun": "notes",
+      "long_commands": false
+    },
+    "notes": [
+      {
+        "file": "preface/harness-notes.md",
+        "unless": "hook_notes_native"
+      },
+      {
+        "file": "preface/context-window.md",
+        "if": "compacts_silently"
+      }
+    ]
+  },
+  "vocab": {}
+}

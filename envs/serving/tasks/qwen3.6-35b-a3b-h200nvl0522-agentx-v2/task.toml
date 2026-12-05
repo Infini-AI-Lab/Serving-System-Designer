@@ -1,0 +1,33 @@
+# qwen3.6-35b-a3b-h200nvl0522-agentx-v2: serve Qwen3.6-35B-A3B on 1 × NVIDIA H200 NVL for the `agentx-cc-256k-v2`
+# workload, with the model card's SGLang command (NEXTN, both parsers) on one GPU as the reference.
+#
+# The four lines below are the whole recipe. Everything else about this task -- the reference measurements per
+# seed, the test bands -- is measured on this hardware (a local H200 NVL, through the local backend) and lives in
+# the dataset entry, not here. This is the SGLang 0.5.22 variant of the task of the same name without
+# "0522": the same model, traffic, tests and SLO, re-measured on the newer engine. Build and push it with tools/task_build.py once the measurements exist.
+model = "qwen3.6-35b-a3b"
+hardware = "local-h200-nvl-sglang-0.5.22"
+traffic = "agentx-cc-256k-v2"
+tests = ["math500", "stress-longctx", "usage-audit", "longctx-256k", "toolcall"]
+hours = 12
+# The SLO below is the customer's requirement and is REPORTED, not gated: acceptance measures it on every grader
+# seed beside income, and the run's result is the pair (SLO met?, income) per seed. Completion and the tests
+# still gate and still zero the reward. This traffic has no faithfulness gate.
+slo_gate = false
+
+# The SLO is the customer's requirement, set here from the stock server's measurements on this machine: 1.2 x the
+# worst dev seed at the operating point (c=4, stock's best rung: $29.20/GPU-h mean over the 8 dev seeds against
+# $27.34 at c=8), so the configuration handed to the agent meets it on every dev seed. One rung up it is missed on
+# every dev seed (c=8: ttft p90 5.1-29.1 s). Measured with readiness = /health 200 and /v1/models 200.
+[slo]
+ttft_s = { percentile = 90, max = 4.5 }                 # stock at c=4 on the dev seeds: 0.42-3.78 s
+stream_tokens_per_s = { percentile = 10, min = 36.5 }   # stock at c=4 on the dev seeds: 44.2-203.6 tok/s
+
+[eval]
+ready_timeout_s = 2400
+traffic_timeout_s = 2400                # a 900 s window plus up to 300 s of drain, with room for a slow system
+test_timeout_s = { math500 = 5400, "stress-longctx" = 3600, "usage-audit" = 1800, "longctx-256k" = 3600, toolcall = 3600 }
+estimate_min = { traffic = 70, tests = 60, "traffic+tests" = 130 }   # traffic: 3 grader seeds x (900 s + drain + start)
+
+[traffic_params]
+duration_s = 900                        # the window in which sessions start; the same convention as every v2 task

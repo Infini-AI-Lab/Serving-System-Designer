@@ -1,0 +1,95 @@
+{
+  "description": "Agentic coding sessions replayed at a chosen concurrency (AgentX-style traffic). Scored on income per GPU-hour over the traffic window, gated on completion (and faithfulness when a task supplies probes); the SLO is reported. Same load as agentx-cc-256k; differs only in scoring: the denominator is the window (a constant), and a request abandoned at the drain deadline counts as failed unless it was sent inside the last abort_grace_s.",
+  "run": {
+    "seed": 1,
+    "drain_s": 300,
+    "max_gap_s": 60,
+    "system_idle_cap_s": 10,
+    "start_max_fraction": 0.9,
+    "max_output_tokens": 8192,
+    "context_limit": 262144
+  },
+  "scoring": {
+    "denominator": "window",
+    "abort_grace_s": 300
+  },
+  "parameters": {
+    "concurrency": {
+      "set_by": "system",
+      "type": "int",
+      "default": 2,
+      "min": 1,
+      "max": 256,
+      "unit": "sessions",
+      "doc": "parallel session lanes"
+    },
+    "duration_s": {
+      "set_by": "dev",
+      "type": "float",
+      "default": 1200,
+      "min": 120,
+      "max": 1200,
+      "unit": "s",
+      "doc": "window in which requests start; shorten it for quicker development runs"
+    }
+  },
+  "pricing_usd_per_million_tokens": {
+    "input": 0.065,
+    "cached_input": 0.065,
+    "output": 0.26,
+    "note": "Placeholder prices; a task sets its own. Cached input is priced like input on purpose: cached tokens are server-reported, and equal prices remove any incentive to misreport them."
+  },
+  "gates": {
+    "completion_rate": {
+      "min": 0.99
+    },
+    "faithfulness": {
+      "min_probes": 2,
+      "probe_pass_match": 0.25,
+      "pass_fraction_min": 0.5
+    }
+  },
+  "faithfulness": {
+    "compare_tokens": 32,
+    "probes": []
+  },
+  "calibration": {
+    "probes": "not measured: tools/make_traffic_probes.py against THIS task's reference server",
+    "default_load": "not measured"
+  },
+  "reference_measurements": {
+    "engine": "not measured",
+    "hardware": "not measured",
+    "window": "not measured",
+    "by_concurrency": {}
+  },
+  "slo_metrics": {
+    "ttft_s": {
+      "label": "time to first token",
+      "direction": "max",
+      "percentile": 90,
+      "default": 6.0,
+      "unit": "s",
+      "step": 0.5,
+      "min": 0.5,
+      "max": 120.0
+    },
+    "stream_tokens_per_s": {
+      "label": "decode speed",
+      "direction": "min",
+      "percentile": 10,
+      "default": 18.0,
+      "unit": "tok/s",
+      "step": 1,
+      "min": 1,
+      "max": 200
+    }
+  },
+  "source": {
+    "dataset": "semianalysisai/cc-traces-weka-062126-256k",
+    "revision": "8fecd2fc56694469f758f0afbbb6335ad3043740",
+    "license": "Apache-2.0",
+    "converted_by": "serving_env/tools/convert_agentx_sessions.py",
+    "content": "data/code.txt: CPython 3.13 standard library sources (PSF License)"
+  }
+}

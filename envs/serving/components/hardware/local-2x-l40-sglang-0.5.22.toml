@@ -1,0 +1,7 @@
+environment = "local"
+gpu_type = "NVIDIA L40"
+gpu_desc = "2 × NVIDIA L40 (48 GB each)"
+gpus = 2
+cpus = 16
+memory_mb = 131072
+reference_args = ""

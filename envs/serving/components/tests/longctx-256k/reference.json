@@ -1,0 +1,23 @@
+{
+  "description": "Multi-needle retrieval at 128k-240k tokens (where the agentic traffic lives), and prefix-cache isolation: prompts identical except for one needle's value near the end of a long shared document, sent sequentially, concurrently and interleaved, must each answer their own value. Gated on retrieval accuracy, isolation accuracy, zero contaminations and every request answering. The gates are derived at runtime from the reference system (calibrate.py over `gate_rules.reference_runs` runs with REFERENCE_RUN=1); nothing here is specific to a model.",
+  "workload": {
+    "seed": 20260930,
+    "retrieval_lengths": [
+      131072,
+      196608,
+      245760
+    ],
+    "needles_per_document": 8,
+    "isolation_length": 65536,
+    "isolation_variants": 8,
+    "max_tokens": 64,
+    "concurrency": 8,
+    "request_timeout_s": 3600
+  },
+  "gates": {},
+  "gate_rules": {
+    "reference_runs": 1,
+    "retrieval_allowance_probes": 2,
+    "isolation_allowance_probes": 1
+  }
+}

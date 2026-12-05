@@ -1,0 +1,13 @@
+# Default SGLang version pin shared across tasks. Hardware components inherit these three keys (render.py load_hardware)
+# and declare only machine resources; components requiring a model-specific build override `base_image` and `engine`.
+#
+# To move every task to a new SGLang: change the two lines below, then for each task rebuild its entry
+# (tools/task_build.py) and measure its baseline again (tools/calibrate_task.py): the reference numbers in a task's
+# reference.json are measurements of the engine, and task_build pins the image's digest into the entry a run reads.
+# agents/s800-old/engine-check.sh <tag> shows what the version changes for S800, which needs no edit.
+#
+# The release: lmsysorg/sglang@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae, SGLang commit
+# baa9bef, torch 2.14.1+cu130, flashinfer 0.7.1.
+base_image = "lmsysorg/sglang:v0.5.22"
+engine = "SGLang 0.5.22"
+engine_source = "/sgl-workspace/sglang"

@@ -1,0 +1,9 @@
+{
+  "dataset": "HumanEvalPlus-Mini",
+  "version": "v0.1.10",
+  "source": "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus-Mini.jsonl.gz",
+  "sha256": "91486741f1627101021fbe50523df08eebb5b0bf5e804b633dcd5ca3c14dbd2f",
+  "tasks": 164,
+  "cases": 2677,
+  "oracle_reference": "https://github.com/evalplus/evalplus/blob/v0.3.1/evalplus/eval/__init__.py"
+}

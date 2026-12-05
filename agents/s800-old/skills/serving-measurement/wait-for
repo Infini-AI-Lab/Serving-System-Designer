@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Block until something you are waiting for holds, then print one line. One call instead of a poll loop.
+
+    wait-for server [--port 8000] [--log /tmp/server.log]   the server answers /health (or /v1/models), or it died
+    wait-for file PATH [PATH ...]                           every PATH exists (a result.json, a patch, a report)
+    wait-for pid PID [PID ...]                              every process has exited (a build, a benchmark, a run)
+
+Each gives up after --max seconds (default 1800) and says so. A command here moves to the background after a few
+seconds; read it with your CLI's blocking wait on that job, which returns the moment this one exits. Polling with
+`sleep 4; date; ps ...` instead costs a model call, and a re-read of your whole context, every few seconds.
+
+`server` reports a crash soon after it happens: the launch process is gone (--pid, or no sglang process left) for 10 s,
+or the log shows a Traceback, an out-of-memory error or a fatal exit and the server still does not answer 30 s later
+(SGLang logs some exceptions it survives). It then prints the log's last lines.
+Exit 0 when the condition holds, 1 when what you waited for failed (the server died), 3 on --max.
+"""
+import argparse
+import os
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+FATAL = re.compile(r"Traceback \(most recent call last\)|CUDA out of memory|OutOfMemoryError|RuntimeError: |"
+                   r"Killed|core dumped|exited with code [1-9]|Address already in use")
+POLL_S = 2
+
+
+def answers(port):
+    for path in ("/health", "/v1/models"):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+                if r.status == 200:
+                    return path
+        except Exception:  # noqa: BLE001 - not up yet
+            pass
+    return None
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def sglang_running():
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit():
+            try:
+                if b"sglang" in (p / "cmdline").read_bytes():
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def tail(log, n=15):
+    try:
+        lines = Path(log).read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join("  " + x[:220] for x in lines[-n:])
+
+
+def fatal_in(log, since):
+    try:
+        with open(log, errors="replace") as f:
+            f.seek(since)
+            return FATAL.search(f.read())
+    except OSError:
+        return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("what", choices=["server", "file", "pid"])
+    ap.add_argument("targets", nargs="*")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("SE_PORT", "8000")))
+    ap.add_argument("--log", help="the server's log, to report a crash early and show its last lines")
+    ap.add_argument("--pid", type=int, help="the server's launch process")
+    ap.add_argument("--max", type=float, default=1800)
+    a = ap.parse_args()
+    t0 = time.time()
+    since = Path(a.log).stat().st_size if a.log and Path(a.log).is_file() and a.what == "server" else 0
+    if a.what in ("file", "pid") and not a.targets:
+        sys.exit(f"wait-for {a.what}: name at least one {'path' if a.what == 'file' else 'process id'}")
+    gone_since = bad_since = bad = None
+    while True:
+        took = time.time() - t0
+        if a.what == "server":
+            path = answers(a.port)
+            if path:
+                return print(f"ready: the server on port {a.port} answers {path}, after {took:.0f} s"
+                             + (f" (its log showed {bad.group(0)!r}: read it)" if bad else "")) or 0
+            bad = bad or (fatal_in(a.log, since) if a.log else None)
+            bad_since = (bad_since or time.time()) if bad else None
+            launcher_gone = (a.pid and not alive(a.pid)) or not sglang_running()
+            gone_since = (gone_since or time.time()) if launcher_gone else None
+            if (bad_since and time.time() - bad_since > 30) or (gone_since and time.time() - gone_since > 10):
+                why = f"the log shows {bad.group(0)!r}" if bad else "no server process is running"
+                print(f"failed after {took:.0f} s: {why}." + (f" The log's last lines ({a.log}):\n{tail(a.log)}" if a.log else ""))
+                return 1
+        elif a.what == "file":
+            missing = [p for p in a.targets if not Path(p).exists()]
+            if not missing:
+                return print(f"ready: {', '.join(a.targets)} exist{'s' if len(a.targets) == 1 else ''}, after {took:.0f} s") or 0
+        else:
+            running = [p for p in a.targets if alive(p)]
+            if not running:
+                return print(f"done: process{'es' if len(a.targets) > 1 else ''} {', '.join(a.targets)} exited, after {took:.0f} s") or 0
+        if took > a.max:
+            print(f"gave up after {took:.0f} s (--max): still waiting for the {a.what}"
+                  + (f" ({', '.join(a.targets)})" if a.targets else "") + (f"\n{tail(a.log)}" if a.log else ""))
+            return 3
+        time.sleep(POLL_S)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

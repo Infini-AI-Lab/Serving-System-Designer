@@ -1,0 +1,29 @@
+# nemotron3.5-super-vl-120b-a12b-nvfp4-h200nvl-agentx-v2: serve NVIDIA Nemotron 3.5 Super VL NVFP4 on 1 × NVIDIA H200 NVL for the
+# `agentx-cc-256k-v2` workload, with the model card's SGLang command on one GPU as the reference.
+#
+# The four lines below are the whole recipe. Everything else about this task -- the reference measurements per
+# seed, the test bands -- is measured on this hardware (a local H200 NVL, through the local backend) and lives in
+# the dataset entry, not here. Build and push it with tools/task_build.py once the measurements exist.
+model = "nemotron3.5-super-vl-120b-a12b-nvfp4"
+hardware = "local-h200-nvl-sglang-nemotron3-5-super"
+traffic = "agentx-cc-256k-v2"
+tests = ["math500", "stress-longctx", "usage-audit", "longctx-256k", "toolcall"]
+hours = 12
+# The SLO below is the customer's requirement and is REPORTED, not gated: acceptance measures it on every grader
+# seed beside income, and the run's result is the pair (SLO met?, income) per seed. Completion and the tests
+# still gate and still zero the reward. This traffic has no faithfulness gate.
+slo_gate = false
+
+[slo]
+# 1.2 x the worst dev seed at the operating point (concurrency 4) on the recalibrated reference server.
+ttft_s = { percentile = 90, max = 27.0 }
+stream_tokens_per_s = { percentile = 10, min = 13.0 }
+
+[eval]
+ready_timeout_s = 2400
+traffic_timeout_s = 2400                # a 900 s window plus up to 300 s of drain, with room for a slow system
+test_timeout_s = { math500 = 5400, "stress-longctx" = 3600, "usage-audit" = 1800, "longctx-256k" = 3600, toolcall = 3600 }
+estimate_min = { traffic = 70, tests = 60, "traffic+tests" = 130 }   # traffic: 3 grader seeds x (900 s + drain + start)
+
+[traffic_params]
+duration_s = 900                        # the window in which sessions start; the same convention as every v2 task

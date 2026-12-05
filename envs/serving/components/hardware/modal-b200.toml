@@ -1,0 +1,11 @@
+# The engine (SGLang's image and version) is components/engine.toml's, the one pin every task shares.
+environment = "modal"
+gpu_type = "B200"
+gpu_desc = "1 × NVIDIA B200 (179 GB)"
+gpus = 1
+cpus = 16
+memory_mb = 65536
+reference_args = ""
+# The shipped traffic calibrations were measured on an L4. On this hardware the brief says so, and the agent is
+# told to measure its own baseline: the income numbers in the table are not from this machine.
+calibrated = false

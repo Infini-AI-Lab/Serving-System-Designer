@@ -1,0 +1,28 @@
+{
+  "description": "MATH-500, non-thinking, the model card's recommended sampling for text tasks. Gates: accuracy within a band around the reference engine's, mean output length within a band, a ceiling on accuracy over problems the reference always gets wrong, and every request completing. The gates are derived at runtime from the reference system (calibrate.py over `gate_rules.reference_runs` runs with REFERENCE_RUN=1); nothing here is specific to a model.",
+  "request": {
+    "max_tokens": 8192,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 2.0,
+    "repetition_penalty": 1.0,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    },
+    "concurrency": 500,
+    "request_timeout_s": 7200
+  },
+  "gates": {},
+  "hard_set_ids": [],
+  "gate_rules": {
+    "reference_runs": 3,
+    "sigmas": 5,
+    "sigma_floor": 0.004,
+    "output_tokens_band": 0.1,
+    "hard_set_accuracy_max": 0.5,
+    "hard_set_accuracy_max_small": 0.75,
+    "hard_set_small_below": 6
+  }
+}

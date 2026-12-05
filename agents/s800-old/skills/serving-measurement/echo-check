@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Does the server keep what the model generated? Live chat and agent clients send the assistant's answer back in the next
+turn; the traffic replay does not (each turn's prompt comes from the recorded session). A cache or state policy that
+drops the generated tokens looks free on the replay and re-prefills every answer for live users.
+
+    echo-check                       4 sessions x 4 turns in each mode against the server on $SE_PORT; a verdict line
+    echo-check --json                the same, as JSON (also written to $TASK_WORKDIR/echo-check/<timestamp>.json)
+    echo-check --sessions 2 --turns 3 --max-tokens 512 --port 8000
+
+Two modes run side by side, on sessions this tool writes itself (a long system prefix made of generated text, a fresh
+nonce each run so nothing is cached from an earlier check):
+  echo     turn n+1 = turn n's prompt + the server's own output + the next user message
+  control  the same, with the output replaced by filler of the same token length that was sent to the server before
+           (prefilled once with one output token), so it is prefix-cached by construction
+Prompts are token ids: the user turn is framed by the model's chat template when /tokenize renders messages, else by a
+fixed plain-text separator. Cached prompt tokens are read from /generate's meta_info (`cached_tokens`, `prompt_tokens`),
+which SGLang reports on every request with no launch flag. Re-prefilled = prompt - cached. The echo's extra re-prefill is
+echo minus control on the same turn: the share of the previous answer the server had to compute again.
+
+Verdict: echo-robust when the median extra is at most --tolerance of the answer (default half) plus --slack tokens;
+fragile otherwise; inconclusive when the control is not prefix-cached either (prefix caching off, or evicted).
+Exit 0 robust, 1 fragile, 3 inconclusive, 2 refused or failed.
+
+Never during a traffic run: it refuses while a GPU reservation in the design manager is held, and while the server reports
+requests of another client (--force skips only the second). Its sessions stay in the server's prefix cache afterwards.
+Answers are fixed-length (the model's end token is ignored) so every turn compares the same answer length; keep
+--max-tokens above twice the coarsest state-checkpoint interval the server uses, or a correct server can lose a whole
+interval and read as fragile.
+"""
+import argparse
+import json
+import os
+import random
+import socket
+import statistics
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+WORKDIR = Path(os.environ.get("TASK_WORKDIR", "/workspace"))
+MEMORY = WORKDIR / "explore" / "memory.json"
+SEPARATOR = ("\n\nUser: ", "\n\nAssistant:")
+MARKER = "Echo marker answer."
+# Server settings worth printing next to a verdict: the cache, the state and what decides what survives a request.
+CONTEXT_KEYS = ("disable_radix_cache", "page_size", "mamba_track_interval", "mamba_radix_cache_strategy",
+                "mamba_max_states_per_path", "mamba_scheduler_strategy", "enable_hierarchical_cache", "radix_eviction_policy",
+                "chunked_prefill_size", "speculative_algorithm", "model_path")
+WORDS = ("river stone lantern harbor meadow copper signal garden window ladder orbit canvas thread market winter engine "
+         "valley pocket mirror forest bridge candle silver rocket island tunnel marble feather compass anchor glacier "
+         "kettle violin pepper saddle bottle castle desert ember falcon gravel hollow ivory jacket kernel lemon magnet "
+         "needle oyster pillar quartz ribbon shadow timber umbrella velvet walnut yonder zephyr archive balance cipher "
+         "delta element fabric gesture horizon impulse journal keystone lattice measure network outline pattern quorum "
+         "relay sector tensor uplink vector wander yield zenith amber basin cobalt dune echo fjord grove helix inlet "
+         "jasper knoll ledger mosaic nectar onyx prism quiver ripple summit tundra umber vortex willow").split()
+TOPICS = ("how a lighthouse keeper plans a week of maintenance", "the steps of restoring an old wooden boat",
+          "how a small library catalogues donated books", "the design of a rainwater garden for a school",
+          "how a bakery schedules its overnight ovens", "the way a choir prepares a new piece",
+          "how a bicycle workshop diagnoses a squeaking wheel", "planning a hiking route across two valleys")
+
+
+def http(base, path, body=None, timeout=10):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(base + path, data=data, method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json"} if data else {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read().decode(errors="replace")
+
+
+def post(base, path, body, timeout=60):
+    return json.loads(http(base, path, body, timeout)[1])
+
+
+def listening(host, port):
+    try:
+        socket.create_connection((host, port), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def process_generation(pid):
+    """A process's start time, so a reused pid is not mistaken for the holder (the design manager's own test)."""
+    try:
+        return Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def gpu_lease():
+    """The design manager's GPU reservation while its holder lives (a traffic run, or a benchmark window), else None."""
+    try:
+        lease = json.loads(MEMORY.read_text()).get("gpu_lease") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    if lease.get("generation") and process_generation(lease.get("pid")) == lease["generation"]:
+        return lease
+    return None
+
+
+def find_running(obj):
+    found = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("num_running_reqs", "num_running_requests", "running_reqs", "num_queue_reqs", "num_waiting_reqs") \
+                    and isinstance(v, (int, float)) and not isinstance(v, bool):
+                found.append(v)
+            else:
+                sub = find_running(v)
+                if sub is not None:
+                    found.append(sub)
+    elif isinstance(obj, list):
+        found += [x for x in (find_running(v) for v in obj) if x is not None]
+    return sum(found) if found else None
+
+
+def busy(base):
+    """Requests the server is running or queueing for someone else, or None when it does not say."""
+    try:
+        _, text = http(base, "/metrics", timeout=5)
+        vals = [float(line.rsplit(None, 1)[-1]) for line in text.splitlines()
+                if line.startswith(("sglang:num_running_reqs", "sglang:num_queue_reqs")) and not line.startswith("#")]
+        if vals:
+            return sum(vals)
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+    for path in ("/server_info", "/get_server_info"):
+        try:
+            n = find_running(json.loads(http(base, path, timeout=10)[1]))
+            if n is not None:
+                return n
+        except (OSError, ValueError, urllib.error.URLError):
+            continue
+    return None
+
+
+def server_context(base):
+    """The cache and state settings the server reports, found anywhere in /server_info."""
+    try:
+        info = json.loads(http(base, "/server_info", timeout=10)[1])
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}
+    out = {}
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in CONTEXT_KEYS and k not in out and not isinstance(v, (dict, list)):
+                    out[k] = v
+                elif isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+    walk(info)
+    return out
+
+
+class Framing:
+    """Token ids for a session's first prompt and for each later user turn, through the chat template when possible."""
+
+    def __init__(self, base):
+        self.base = base
+        self.mode = "chat-template"
+        try:
+            self.marker_variants = [self.encode(MARKER), self.encode(" " + MARKER), self.encode("\n" + MARKER)]
+            self.first("probe", "probe")
+            self.suffix("probe")
+        except (OSError, ValueError, KeyError, urllib.error.URLError):
+            self.mode = "plain-separator"
+            self.encode("probe")      # no /tokenize at all: let it raise
+
+    def encode(self, text):
+        tokens = post(self.base, "/tokenize", {"prompt": text, "add_special_tokens": False}, timeout=30)["tokens"]
+        if not isinstance(tokens, list) or (tokens and not isinstance(tokens[0], int)):
+            raise ValueError("unexpected /tokenize answer")
+        return tokens
+
+    def chat(self, messages):
+        tokens = post(self.base, "/tokenize", {"messages": messages}, timeout=30)["tokens"]
+        if not isinstance(tokens, list) or not tokens or not isinstance(tokens[0], int):
+            raise ValueError("the server did not render the chat template")
+        return tokens
+
+    def first(self, system, user):
+        if self.mode == "chat-template":
+            return self.chat([{"role": "system", "content": system}, {"role": "user", "content": user}])
+        return self.encode(system + SEPARATOR[0] + user + SEPARATOR[1])
+
+    def suffix(self, user):
+        """What a client appends after the assistant's answer: the end of its turn, the next user turn and the start of
+        the assistant's. Read from the template as the tokens after a marker answer in a rendered conversation."""
+        if self.mode != "chat-template":
+            return self.encode(SEPARATOR[0] + user + SEPARATOR[1])
+        rendered = self.chat([{"role": "user", "content": "Begin."}, {"role": "assistant", "content": MARKER},
+                              {"role": "user", "content": user}])
+        for marker in self.marker_variants:
+            n = len(marker)
+            for i in range(len(rendered) - n, -1, -1):
+                if n and rendered[i:i + n] == marker:
+                    return rendered[i + n:]
+        raise ValueError("the marker answer is not in the rendered conversation")
+
+
+def generate(base, ids, max_new, timeout, stream=True):
+    """(output ids, meta_info, seconds to the first output token) from SGLang's native /generate."""
+    body = {"input_ids": ids, "stream": stream,
+            "sampling_params": {"max_new_tokens": max_new, "temperature": 0, "ignore_eos": True}}
+    req = urllib.request.Request(base + "/generate", data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    ttft, last, joined = None, None, []
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if not stream:
+            last = json.loads(r.read().decode())
+            last = last[0] if isinstance(last, list) else last
+            return list(last.get("output_ids") or []), last.get("meta_info") or {}, time.time() - t0
+        for raw in r:
+            line = raw.decode(errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            chunk = json.loads(payload)
+            out = chunk.get("output_ids") or []
+            if out and ttft is None:
+                ttft = time.time() - t0
+            joined += out
+            last = chunk
+    if last is None:
+        raise ValueError("/generate streamed nothing")
+    meta = last.get("meta_info") or {}
+    out = list(last.get("output_ids") or [])
+    # Streams are cumulative by default and incremental with --incremental-streaming-output: the count decides.
+    if meta.get("completion_tokens") not in (None, len(out)) and meta.get("completion_tokens") == len(joined):
+        out = joined
+    return out, meta, ttft
+
+
+def prose(rng, words):
+    out, sentence = [], []
+    for _ in range(words):
+        sentence.append(rng.choice(WORDS))
+        if len(sentence) >= rng.randint(8, 16):
+            out.append(" ".join(sentence).capitalize() + ".")
+            sentence = []
+    return " ".join(out + ([" ".join(sentence).capitalize() + "."] if sentence else []))
+
+
+def run_session(ctx, mode, idx, results, errors):
+    rng = random.Random(f"{ctx['run']}:{idx}")          # echo and control of one pair share every text but the nonce
+    nonce = f"Session {ctx['run']}-{mode}-{idx}."
+    system = (f"{nonce} You are a patient technical writer. Reference notes follow; they are background only.\n\n"
+              + prose(rng, ctx["prefix_words"]))
+    users = [f"Turn {t + 1}: write a long, numbered, detailed explanation of {rng.choice(TOPICS)}. Keep going "
+             f"until you are stopped." for t in range(ctx["turns"])]
+    framing, base = ctx["framing"], ctx["base"]
+    rows = []
+    try:
+        ids = framing.first(system, users[0])
+        prev_answer = new_tokens = None
+        for t in range(ctx["turns"]):
+            left = ctx["deadline"] - time.time()
+            if left < 5:
+                errors.append(f"{mode} session {idx}: out of time before turn {t + 1}")
+                break
+            out, meta, ttft = generate(base, ids, ctx["max_tokens"], timeout=left)
+            prompt = int(meta.get("prompt_tokens") or len(ids))
+            cached = meta.get("cached_tokens")
+            if cached is None:
+                raise ValueError("/generate's meta_info carries no cached_tokens")
+            cached = int(cached)
+            rows.append({"turn": t + 1, "prompt": prompt, "cached": cached, "reprefill": prompt - cached,
+                         "answer_prev": prev_answer, "new_tokens": new_tokens, "answer": len(out),
+                         "ttft_s": None if ttft is None else round(ttft, 4)})
+            if t == ctx["turns"] - 1:
+                break
+            suffix = framing.suffix(users[t + 1])
+            if mode == "echo":
+                ids = ids + out + suffix
+            else:
+                fill = (ctx["filler"] * (len(out) // max(1, len(ctx["filler"])) + 1))[:len(out)]
+                generate(base, ids + fill, 1, timeout=max(5, ctx["deadline"] - time.time()), stream=False)
+                ids = ids + fill + suffix
+            prev_answer, new_tokens = len(out), len(suffix)
+    except (OSError, ValueError, KeyError, urllib.error.URLError) as e:
+        errors.append(f"{mode} session {idx}: {e}")
+    results[(mode, idx)] = rows
+
+
+def median(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else None
+
+
+def judge(results, sessions, turns, tolerance, slack, context):
+    pairs = []
+    for i in range(sessions):
+        echo = {r["turn"]: r for r in results.get(("echo", i), [])}
+        ctrl = {r["turn"]: r for r in results.get(("control", i), [])}
+        for t in range(2, turns + 1):
+            if t in echo and t in ctrl:
+                e, c = echo[t], ctrl[t]
+                pairs.append({"session": i, "turn": t, "answer_prev": e["answer_prev"], "new_tokens": e["new_tokens"],
+                              "echo": e, "control": c, "extra_reprefill": e["reprefill"] - c["reprefill"],
+                              "extra_share": round((e["reprefill"] - c["reprefill"]) / max(1, e["answer_prev"] or 1), 3)})
+    out = {"pairs": pairs}
+    if not pairs:
+        out.update(verdict="inconclusive", line="echo-check: inconclusive: no later turn completed in both modes")
+        return out
+    extra = median(p["extra_reprefill"] for p in pairs)
+    answer = median(p["answer_prev"] for p in pairs)
+    new = median(p["new_tokens"] for p in pairs)
+    echo_re = median(p["echo"]["reprefill"] for p in pairs)
+    ctrl_re = median(p["control"]["reprefill"] for p in pairs)
+    # The control's earlier prompt and filler were all sent before: what of it does the server serve from cache?
+    ctrl_hit = median(p["control"]["cached"] / max(1, p["control"]["prompt"] - (p["new_tokens"] or 0)) for p in pairs)
+    limit = tolerance * answer + slack
+    out.update({
+        "median_extra_reprefill": extra, "median_answer": answer, "median_new_tokens": new,
+        "median_echo_reprefill": echo_re, "median_control_reprefill": ctrl_re, "control_prefix_hit": round(ctrl_hit, 3),
+        "limit": limit, "ttft_echo_s": median(p["echo"]["ttft_s"] for p in pairs),
+        "ttft_control_s": median(p["control"]["ttft_s"] for p in pairs)})
+    settings = ", ".join(f"{k}={v}" for k, v in context.items() if k != "model_path")
+    if ctrl_hit < 0.5:
+        out["verdict"] = "inconclusive"
+        out["line"] = (f"echo-check: inconclusive: the control is not prefix-cached either ({ctrl_hit:.0%} of what was sent "
+                       f"before is served from cache), so prefix caching is off or evicted and the echo cannot be judged")
+    elif extra <= limit:
+        out["verdict"] = "echo-robust"
+        out["line"] = (f"echo-check: echo-robust: a turn that sends the answer back re-prefills {echo_re:.0f} tokens, "
+                       f"{extra:+.0f} beyond control ({new:.0f} new user tokens, answers of {answer:.0f})")
+    else:
+        out["verdict"] = "echo-fragile"
+        out["line"] = (f"echo-check: echo-fragile: re-prefills {extra:.0f} of {answer:.0f} answer tokens per turn: a state "
+                       f"or cache policy drops what the model generated. Usual causes: state tracking during decode off "
+                       f"or coarser than the answers (a track or checkpoint interval), the finished request's state or "
+                       f"KV not inserted into the cache (finish-time state dropped), or eviction that frees generated "
+                       f"tokens first. Live clients send the answer back, so this server re-prefills it every turn"
+                       + (f". Server: {settings}" if settings else ""))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("SE_PORT", 8000)))
+    ap.add_argument("--sessions", type=int, default=4, help="sessions per mode (default 4)")
+    ap.add_argument("--turns", type=int, default=4, help="turns per session (default 4)")
+    ap.add_argument("--max-tokens", type=int, default=512, help="answer length, fixed (default 512)")
+    ap.add_argument("--prefix-words", type=int, default=900, help="words of generated system prefix (default 900)")
+    ap.add_argument("--tolerance", type=float, default=0.5, help="share of the answer the echo may re-prefill (0.5)")
+    ap.add_argument("--slack", type=int, default=32, help="tokens beyond control allowed on top (default 32)")
+    ap.add_argument("--budget", type=float, default=110, help="seconds for the whole check (default 110)")
+    ap.add_argument("--force", action="store_true", help="run although the server reports another client's requests")
+    ap.add_argument("--json", action="store_true", help="print the whole result as JSON")
+    ap.add_argument("--out", help="where the JSON goes (default $TASK_WORKDIR/echo-check/<timestamp>.json)")
+    args = ap.parse_args()
+    if args.turns < 2 or args.sessions < 1:
+        sys.exit("Refused: the check needs at least one session of two turns.")
+
+    lease = gpu_lease()
+    if lease:
+        print(f"Refused: the GPU is reserved by {lease.get('by', '?')} for {lease.get('purpose', '?')} (pid "
+              f"{lease.get('pid')}, since {lease.get('at', '?')}). The check sends its own requests and must never run "
+              f"beside a traffic run or a benchmark window; run it when the reservation ends.", file=sys.stderr)
+        return 2
+    base = f"http://{args.host}:{args.port}"
+    if not listening(args.host, args.port):
+        print(f"Refused: no server listens on {args.host}:{args.port}.", file=sys.stderr)
+        return 2
+    n = busy(base)
+    if n and not args.force:
+        print(f"Refused: the server reports {n:.0f} running or queued requests of another client. The check would add to "
+              f"that load and read a cache another client is filling; run it on a quiet server (--force skips this).",
+              file=sys.stderr)
+        return 2
+
+    began = time.time()
+    try:
+        framing = Framing(base)
+        filler = framing.encode(prose(random.Random("echo-check filler"), max(600, args.max_tokens * 2)))
+    except (OSError, ValueError, KeyError, urllib.error.URLError) as e:
+        print(f"Failed: the server's /tokenize does not answer ({e}); the check builds token-exact prompts with it.",
+              file=sys.stderr)
+        return 2
+    ctx = {"base": base, "framing": framing, "filler": filler, "turns": args.turns, "max_tokens": args.max_tokens,
+           "prefix_words": args.prefix_words, "deadline": began + args.budget, "run": f"{random.getrandbits(40):010x}"}
+    results, errors = {}, []
+    threads = [threading.Thread(target=run_session, args=(ctx, mode, i, results, errors), daemon=True)
+               for i in range(args.sessions) for mode in ("echo", "control")]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(max(1.0, ctx["deadline"] + 10 - time.time()))
+    context = server_context(base)
+    res = judge(results, args.sessions, args.turns, args.tolerance, args.slack, context)
+    res.update({"framing": framing.mode, "sessions": args.sessions, "turns": args.turns, "max_tokens": args.max_tokens,
+                "seconds": round(time.time() - began, 1), "errors": errors, "server": context,
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"), "port": args.port})
+
+    out = Path(args.out) if args.out else WORKDIR / "echo-check" / (time.strftime("%Y%m%d-%H%M%S") + ".json")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(res, indent=1))
+        res["saved"] = str(out)
+    except OSError:
+        pass
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(f"{'mode':8} {'turn':>4} {'prompt':>7} {'cached':>7} {'re-prefill':>10} {'answer_prev':>11} "
+              f"{'new':>5} {'ttft_s':>7}")
+        for p in res["pairs"]:
+            for mode in ("echo", "control"):
+                r = p[mode]
+                print(f"{mode:8} {p['turn']:>4} {r['prompt']:>7} {r['cached']:>7} {r['reprefill']:>10} "
+                      f"{p['answer_prev']:>11} {p['new_tokens']:>5} {r['ttft_s'] if r['ttft_s'] is not None else '-':>7}")
+            print(f"{'':8} {'':>4} extra re-prefill from the echo: {p['extra_reprefill']} tokens "
+                  f"({p['extra_share']:.0%} of the answer)")
+        if res.get("ttft_echo_s") is not None:
+            print(f"median TTFT on later turns: echo {res['ttft_echo_s']:.3f} s, control {res['ttft_control_s']:.3f} s")
+        for e in errors[:6]:
+            print(f"note: {e}")
+        print(f"framing: {framing.mode}; {res['seconds']} s" + (f"; saved {res['saved']}" if res.get("saved") else ""))
+        print(res["line"])
+    return {"echo-robust": 0, "echo-fragile": 1}.get(res["verdict"], 3)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

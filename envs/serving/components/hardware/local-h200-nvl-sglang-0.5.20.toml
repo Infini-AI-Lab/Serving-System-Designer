@@ -1,0 +1,10 @@
+# The engine (SGLang's image and version) is components/engine.toml's, the one pin every task shares.
+# Single local H200 NVL using the shared engine pin from components/engine.toml. Re-calibrate task baselines whenever
+# rebuilding entries against an updated engine pin.
+environment = "local"
+gpu_type = "H200 NVL"                     # word-matched against nvidia-smi's "NVIDIA H200 NVL"
+gpu_desc = "1 × NVIDIA H200 NVL (141 GB)"
+gpus = 1
+cpus = 16
+memory_mb = 131072
+reference_args = ""

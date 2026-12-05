@@ -1,0 +1,25 @@
+template:
+  id: s800
+  version: "1.1"
+  contract: "2"
+  name: S800
+# S800's adapter: everything of S800 a learner may change, in one directory. ADAPTER.md is the map the agent is given
+# in its always-on file; skills/ holds the pages it reads, the method's settings (skills/serving-plan/tunables.toml) and
+# the harness's policy (skills/serving-plan/policy.toml: what a self-improving step moves, one knob a step);
+# agents/ holds three role pages. S800 installs these with its tools (agents/_lib/cli/install_method.py, method.json's
+# `adapter`). During an engagement the Hermit stream works on a copy of it made from the run's installed files
+# (../../hermit/make_copy.py), and lays every accepted version back over what the agent reads (../../hermit/pipeline.py).
+# Everything else of S800 is outside this directory and cannot be changed: the anti-hacking rules and the rest of the
+# always-on file, the tools and their data, the hooks, the reviewer and engineer pages, the grader.
+structure:
+  learnable:
+    - path: ADAPTER.md
+      format: {text: true, max_bytes: 3000}
+    - path: skills/**
+      format: {text: true, max_bytes: 80000, max_files: 140}
+    - path: agents/*.md
+      format: {text: true, max_bytes: 40000, max_files: 3, frontmatter: [name, description]}
+  fixed:
+    - exports.yaml
+    - README.md
+check: .hermit/check.py:check

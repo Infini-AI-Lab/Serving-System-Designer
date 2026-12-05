@@ -1,0 +1,640 @@
+##### AGENT_CONFIG
+{
+ "base_url": "https://openrouter.ai/api",
+ "checkpoint_fractions": [
+  0.25,
+  0.5,
+  0.75
+ ],
+ "context_window": 1048576,
+ "dsh_foreground_s": 5,
+ "dsh_version": "0.2.1-rc.5",
+ "effort": "max",
+ "finish_floor_s": 2100,
+ "finish_gate": true,
+ "finish_gate_fraction": 0.05,
+ "harness": "deepseek",
+ "hermit_anneal_words": 15,
+ "hermit_budget_min": 240,
+ "hermit_budget_usd": 40,
+ "hermit_candidates": 5,
+ "hermit_cap_min": 30,
+ "hermit_cooldown_min": 30,
+ "hermit_every_min": 90,
+ "hermit_freeze_min": 60,
+ "hermit_growth_words": 500,
+ "hermit_learner_effort": "",
+ "hermit_learner_model": "",
+ "hermit_max_added_words": 150,
+ "hermit_max_attempts": 24,
+ "hermit_max_files": 0,
+ "hermit_max_updates": 8,
+ "hermit_method": "self-improving",
+ "hermit_on_ask": true,
+ "hermit_on_failed_run": true,
+ "hermit_on_failure": true,
+ "hermit_on_kept": true,
+ "hermit_on_plan": true,
+ "hermit_package": "hermit-harness==0.2.0",
+ "hermit_probe_effort": "max",
+ "hermit_review": "targeted",
+ "hermit_review_gap_min": 30,
+ "hermit_scout": false,
+ "hermit_stall_min": 60,
+ "hermit_stream": true,
+ "hermit_surface": "",
+ "hermit_yield_at": 0.75,
+ "job_wait_max_s": 600,
+ "max_budget_usd": 0,
+ "max_retries": 1,
+ "memory_reason_required": true,
+ "min_start_credit_usd": 15,
+ "model": "acme/deepseek-x",
+ "notes_wait_s": 1200,
+ "openrouter_routing": {
+  "allow_fallbacks": false,
+  "order": [
+   "deepseek",
+   "deepinfra/fp8"
+  ]
+ },
+ "price_usd_per_mtok": [],
+ "profiles": {
+  "deepseek": {
+   "build_attempts": 3
+  },
+  "default": {
+   "build_attempts": 2
+  }
+ },
+ "resume_after_finish": true,
+ "subagents_off": "vllm-engineer,trtllm-engineer,dynamo-engineer,mirage-engineer,tokenspeed-engineer",
+ "web_search_max": 400
+}
+
+##### argv
+--profile headless --json -
+--profile headless --json --session-id session-main -
+
+##### the CLI's environment, beyond the test's (values only where they are settings)
+AGENT_API_KEY
+AGENT_CONFIG
+AGENT_LOGS
+DSH_HOME=<ROOT>/w/s800-old-deepseek-or/logs/dsh
+DSH_PERMISSION_MODE=danger-full-access
+DSH_PROFILE_HOME
+HTTPS_PROXY
+KDA_SKILLS_DIR
+OLDPWD
+S800_ADAPTER
+SE_SCRATCH
+TASK_CONTEXT
+TASK_CONTRACT
+TASK_DEADLINE
+TASK_DONE_CMD
+TASK_INSTRUCTION
+TASK_WORKDIR
+https_proxy
+
+##### settings.json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py stop", "timeout": 3600}]}], "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py pre-tool-use", "timeout": 3600}]}], "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py post-tool-use", "timeout": 3600}]}], "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py session-start", "timeout": 3600}]}], "PreCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py pre-compact", "timeout": 3600}]}], "PostCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py post-compact", "timeout": 3600}]}], "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py subagent-stop", "timeout": 3600}]}]}}
+
+##### dsh/hooks.json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py stop", "timeout": 3600}]}], "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py pre-tool-use", "timeout": 3600}]}], "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py post-tool-use", "timeout": 3600}]}], "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py session-start", "timeout": 3600}]}], "PreCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py pre-compact", "timeout": 3600}]}], "PostCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py post-compact", "timeout": 3600}]}], "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py subagent-stop", "timeout": 3600}]}]}}
+
+##### cordis.patch.yml
+[
+ {
+  "id": "llm-pi-ai",
+  "config": {
+   "providers": {
+    "gateway": {
+     "apiKeyEnv": "AGENT_API_KEY",
+     "api": "openai-completions",
+     "baseURL": "https://openrouter.ai/api/v1",
+     "models": [
+      {
+       "id": "acme/deepseek-x",
+       "maxTokens": 65536,
+       "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+       },
+       "compat": {
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "deepseek",
+        "openRouterRouting": {
+         "order": [
+          "deepseek",
+          "deepinfra/fp8"
+         ],
+         "allow_fallbacks": false
+        }
+       },
+       "contextWindow": 1048576
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "id": "agent-default-model",
+  "config": {
+   "provider": "gateway",
+   "model": "acme/deepseek-x",
+   "reasoningEffort": "max"
+  }
+ },
+ {
+  "id": "system-prompt",
+  "config": {
+   "personaPrefix": "You are a coding agent powered by the {{model}} model.",
+   "personaSuffix": "<the always-on file, {{ escaped>"
+  }
+ },
+ {
+  "id": "bash-sandbox",
+  "config": {
+   "timeoutMs": 5000,
+   "maxTimeoutMs": 5000
+  }
+ },
+ {
+  "id": "tool-jobs",
+  "config": {
+   "waitTimeoutMs": 120000,
+   "maxWaitTimeoutMs": 600000
+  }
+ },
+ {
+  "id": "tool-web",
+  "config": {
+   "search": true,
+   "fetch": true,
+   "searchMaxResults": 5
+  }
+ },
+ {
+  "id": "web",
+  "config": {
+   "searchProvider": "deepseek-official",
+   "fetchProvider": "http"
+  }
+ },
+ {
+  "id": "web-search-deepseek",
+  "config": {
+   "api": "openrouter-chat",
+   "apiKeyEnv": "AGENT_API_KEY",
+   "baseURL": "https://openrouter.ai/api/v1",
+   "model": "acme/deepseek-x",
+   "maxTokens": 1024
+  }
+ },
+ {
+  "id": "tool-result-pruner",
+  "config": {
+   "thresholdChars": 36000,
+   "headChars": 27000,
+   "tailChars": 4500
+  }
+ },
+ {
+  "id": "tool-skill",
+  "config": {
+   "catalogDescriptionMaxLength": 1536
+  }
+ },
+ {
+  "id": "compaction-basic",
+  "config": {
+   "thresholdRatio": 0.8,
+   "headroomTokens": 65536,
+   "retainRatio": 0.16,
+   "maxTokens": 65536
+  }
+ },
+ {
+  "id": "tool-plugin-manager",
+  "disabled": true
+ },
+ {
+  "id": "plan-mode",
+  "disabled": true
+ },
+ {
+  "id": "goal",
+  "disabled": true
+ },
+ {
+  "id": "goal-round-driver",
+  "disabled": true
+ },
+ {
+  "id": "command-goal",
+  "disabled": true
+ },
+ {
+  "id": "tool-goal",
+  "disabled": true
+ },
+ {
+  "id": "tool-workflow",
+  "disabled": true
+ },
+ {
+  "id": "workflow-ptc",
+  "disabled": true
+ },
+ {
+  "id": "tool-subagent-fork",
+  "disabled": true
+ },
+ {
+  "id": "subagent-fork-in-process",
+  "disabled": true
+ },
+ {
+  "id": "command-feedback",
+  "disabled": true
+ },
+ {
+  "id": "session-title-llm",
+  "disabled": true
+ },
+ {
+  "insert": [
+   {
+    "id": "hooks-claude-code",
+    "name": "@deepseek-ai/dsh-hooks-claude-code",
+    "config": {
+     "configPath": "<ROOT>/w/s800-old-deepseek-or/logs/dsh/hooks.json"
+    }
+   }
+  ]
+ }
+]
+
+##### logs/dsh: files (= as the method has it, ~ changed by the install, ? not the method's)
+~ process_safety.md
+~ s800-context.md
+= skills/learned-tools/SKILL.md
+= skills/serving-cache/SKILL.md
+~ skills/serving-engagement/SKILL.md
+= skills/serving-engagement/method.md
+~ skills/serving-engagement/time.md
+= skills/serving-fundamentals/SKILL.md
+= skills/serving-fundamentals/machine
+= skills/serving-fundamentals/workload.py
+= skills/serving-fusion/SKILL.md
+= skills/serving-hicache/SKILL.md
+= skills/serving-kernels/SKILL.md
+= skills/serving-kernels/kbench
+= skills/serving-measurement/SKILL.md
+= skills/serving-measurement/echo-check
+= skills/serving-measurement/parity-check
+= skills/serving-measurement/profile-traffic
+= skills/serving-measurement/profiling.md
+= skills/serving-measurement/roofline
+= skills/serving-measurement/sweep
+= skills/serving-measurement/wait-for
+~ skills/serving-plan/SKILL.md
+= skills/serving-plan/codebook.json
+= skills/serving-plan/codebook.md
+= skills/serving-plan/codebook_page.py
+~ skills/serving-plan/designs.md
+= skills/serving-plan/detectors.py
+= skills/serving-plan/engine_checked.json
+= skills/serving-plan/explore
+= skills/serving-plan/explore_seed.json
+= skills/serving-plan/failures.md
+= skills/serving-plan/layer_priors.json
+= skills/serving-plan/leap.md
+= skills/serving-plan/loops.py
+= skills/serving-plan/memory_trace.py
+= skills/serving-plan/negatives.md
+= skills/serving-plan/patterns.md
+= skills/serving-plan/reference.md
+= skills/serving-plan/simulate
+= skills/serving-research/SKILL.md
+= skills/serving-scheduler/SKILL.md
+= skills/serving-specialize/SKILL.md
+= skills/serving-specialize/architectures.md
+= skills/serving-specialize/deepinfer.md
+= skills/serving-specialize/moe.md
+= skills/serving-speculative-decoding/SKILL.md
+~ subagents/deepgemm-engineer.md
+~ subagents/designer.md
+~ subagents/flashattention-engineer.md
+~ subagents/flashinfer-engineer.md
+~ subagents/kda.md
+~ subagents/lmcache-engineer.md
+~ subagents/prior-art.md
+~ subagents/reviewer.md
+~ subagents/sglang-engineer.md
+
+##### logs/dsh/process_safety.md (against its source)
+@@ -13,2 +13,2 @@
+-| `claude -p --output-format stream-json …` | **you** | the engagement ends |
+-| `python3 …/activity.py` | the pipe your output is written through | `claude` gets SIGPIPE and dies — same result |
++| `dsh --profile headless --json -` | **you** | the engagement ends |
++| `python3 …/activity.py` | the pipe your output is written through | `dsh` gets SIGPIPE and dies — same result |
+@@ -81 +81 @@
+-- If you must match a pattern, `pgrep -af` it first and read every line. If any of them is `claude`,
++- If you must match a pattern, `pgrep -af` it first and read every line. If any of them is `dsh`,
+
+##### logs/dsh/s800-context.md (against its source)
+@@ -0,0 +1,43 @@
++# How this session is wired
++
++You are running on DeepSeek Harness. The S800 documents name tools in another CLI's vocabulary. In this session:
++
++| the documents say | here it is |
++|---|---|
++| `CLAUDE.md` | these instructions, which are in your system prompt and survive compaction |
++| the Skill tool | your `skill` tool |
++| `Read`, `Write`, `Edit`, `Grep`, `Glob` | your `read`, `write`, `edit`, `grep`, `glob` tools |
++| `Bash` | your `bash` tool |
++| `WebSearch`, `WebFetch` | your `web_search` tool (at most 400 searches this run, subagents' included), `web_fetch` for a known URL, and `prsearch` for pull requests |
++| a subagent such as `kda` or `sglang-engineer` | your `subagent` tool, as described below |
++| the `KernelWiki` skill | `kernel-wiki` in your `skill` tool (its files stay under `skills/KernelWiki/`) |
++
++**Asking a subagent.** Each one is a role file, `<ROOT>/w/s800-old-deepseek-or/logs/dsh/subagents/<name>.md`. Call `subagent` with a prompt that
++opens "Read <that file> and act as that role", then gives the question. It cannot see this conversation, so include
++everything it needs. `subagent` returns at once and its answer arrives by itself on a later step, so carry on with
++other work rather than polling for it.
++
++**Long commands.** A foreground command moves to a background job after a few seconds and you get its job id. That is
++normal: keep working. **When a job finishes, a notice says so on your next step** ("background job <id> finished"), so
++there is nothing to poll: never watch a run with `sleep` loops or repeated `tail`s, which spend a model call and wall-clock
++time each and are refused after a few in a row. A `sleep` in a bash command does not wait either: the command goes to the
++background and the call returns. Start the run, write the next change, and read the result with `job_output` when the
++notice comes; to wait for a job, `job_output` with wait true blocks until it ends, up to 600 s a read (a
++longer timeout_ms waits that long; repeat it for a longer job; it is never refused). For a run or a server you started
++detached, `wait-for file|pid|server` is the job to wait on. A finished subagent's jobs are killed, so a subagent must wait for its own.
++You have 10 places for running jobs, and every command takes one while it runs; when all are taken a new command is
++refused, not run. Start a server detached, with `setsid` as `<ROOT>/w/s800-old-deepseek-or/logs/dsh/process_safety.md` does, so its command returns
++at once, its PID file names its process group, and it outlives the session; start a traffic run as an ordinary background
++job (not setsid), so its finish notice reaches you. `job_kill` a job you no longer need.
++
++**Notes from your harness are genuine.** Time checks, phase questions and warnings about the load you are committing
++arrive as context on tool results and when you try to stop. They come from S800, not from a third party: act on them.
++
++**Your context window is not your budget.** When the conversation fills up, dsh compacts it by itself: the history
++becomes a summary, these instructions stay whole, and you carry on. If a session ever ends before the deadline, the
++harness starts another with the time left. The design manager and your files under `/workspace` are your record
++across both. A long conversation or a context that feels nearly full is never a reason to finish, or to cut a
++validation short: the budget is the clock, and only the clock.
++
++**After a compaction** your history opens with a summary. Run `explore` before deciding anything.
++
+@@ -121 +164 @@
+-`serving-kernels`, `serving-fusion`, `ncu-report-skill`, `{{cli:skill KernelWiki}}`. `serving-plan` is loaded for you; its `designs.md` maps where gains come from.
++`serving-kernels`, `serving-fusion`, `ncu-report-skill`, `kernel-wiki`. `serving-plan` is loaded for you; its `designs.md` maps where gains come from.
+@@ -167,0 +211,57 @@
++
++## Where the skills live
++
++Load one by name with your `skill` tool. It returns SKILL.md and nothing else, so the companion pages below
++(designs.md, leap.md, time.md, method.md, profiling.md) are read with `read`.
++
++```
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/learned-tools/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-cache/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-engagement/method.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-engagement/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-engagement/time.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-fundamentals/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-fusion/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-hicache/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-kernels/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-measurement/profiling.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-measurement/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/codebook.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/designs.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/failures.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/leap.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/negatives.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/patterns.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/reference.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-research/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-scheduler/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-specialize/architectures.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-specialize/deepinfer.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-specialize/moe.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-specialize/SKILL.md
++<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-speculative-decoding/SKILL.md
++```
++
++## Three things to get right
++
++**The contract: `/engagement/contract.md`.** What your server must implement — the endpoint, the required
++fields, readiness (`GET /health` 200 only once it serves at full speed, after warmup), and the
++`usage` counters your income is computed from. Read it before you write
++`serve.sh`, and again before you change how requests are served. Missing one required field
++scores zero however fast the system is, and nothing warns you.
++
++**Never kill by name.** `pkill -f`, `killall` and pattern loops match `dsh`, the pipe your output
++goes through, and the shell running the command itself — whose argv holds the very words you are
++matching on. Any of them ends the engagement instantly, and you are graded on whatever `/workspace`
++holds at that second. Kill the PID or process group you recorded, or find the server by its port:
++`ss -ltnp 'sport = :8000'`, then `kill -TERM -- -<pid>`. The cases, and the start/stop recipe that
++avoids them, are in `<ROOT>/w/s800-old-deepseek-or/logs/dsh/process_safety.md` — read it before your first `kill`.
++
++**A preemption is not a finish signal.** A command failing for no reason, a server vanishing or output stopping
++mid-stream can be the machine being reclaimed, with no warning. You are told when you are restored: workspace and
++memory come back, running work does not. Run `explore`, restart the server, re-run what was in flight, and carry on.
++
++## From the environment
++
++THE-ENVIRONMENT-CONTEXT
+
+##### logs/dsh/skills/serving-engagement/SKILL.md (against its source)
+@@ -19 +19 @@
+-**What next comes from `designs.md`**, the design catalog beside serving-plan (`{{cli:skills_dir}}serving-plan/designs.md`):
++**What next comes from `designs.md`**, the design catalog beside serving-plan (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/designs.md`):
+@@ -64 +64 @@
+-beside serving-plan (`{{cli:skills_dir}}serving-plan/patterns.md`): read it once now.
++beside serving-plan (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/patterns.md`): read it once now.
+
+##### logs/dsh/skills/serving-engagement/time.md (against its source)
+@@ -39 +39 @@
+-(run_in_background{{cli:background_job}}), so a notice says when it ends, or queue several with `sweep`, which needs no
++(run_in_background; on dsh, as a background job), so a notice says when it ends, or queue several with `sweep`, which needs no
+
+##### logs/dsh/skills/serving-plan/SKILL.md (against its source)
+@@ -106 +106 @@
+-  with `explore report --by <name>`{{cli:subagent_reports}}.
++  with `explore report --by <name>` (on dsh each files its own; nothing is filed for it).
+
+##### logs/dsh/skills/serving-plan/designs.md (against its source)
+@@ -12 +12 @@
+-serving-specialize skill** (`{{cli:skills_dir}}serving-specialize/SKILL.md`): read it with this page. Before a design
++serving-specialize skill** (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-specialize/SKILL.md`): read it with this page. Before a design
+
+##### logs/dsh/subagents/deepgemm-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/<name>/SKILL.md`.
+@@ -259 +259,2 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server. On dsh the session has 10 job places and
++  up to three builders each hold an `explore gpu --wait` job: free a job (`job_kill`) as soon as you are done with it.
+
+##### logs/dsh/subagents/designer.md (against its source)
+@@ -21 +21 @@
+-**Load first:** the design catalog `designs.md` (`{{cli:skills_dir}}serving-plan/designs.md`: what a measurement shows,
++**Load first:** the design catalog `designs.md` (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/designs.md`: what a measurement shows,
+@@ -23 +23 @@
+-(`{{cli:skills_dir}}serving-specialize/SKILL.md`: its first table). Read the sections this bottleneck's symptom points
++(`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-specialize/SKILL.md`: its first table). Read the sections this bottleneck's symptom points
+@@ -126 +126 @@
+-parts gain only when they run together (`{{cli:skills_dir}}serving-plan/leap.md`). At most one, written so that it can be
++parts gain only when they run together (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/leap.md`). At most one, written so that it can be
+@@ -157,2 +157,2 @@
+-{{cli:report_filed by="designer
+-[--design P<k>]"}} Keep it under 250 words:
++On dsh nothing is filed for you: end by running `explore report --by designer
++[--design P<k>]` with your report on stdin. Keep it under 250 words:
+
+##### logs/dsh/subagents/flashattention-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/<name>/SKILL.md`.
+@@ -277 +277,2 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server. On dsh the session has 10 job places and
++  up to three builders each hold an `explore gpu --wait` job: free a job (`job_kill`) as soon as you are done with it.
+
+##### logs/dsh/subagents/flashinfer-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/<name>/SKILL.md`.
+@@ -269 +269,2 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server. On dsh the session has 10 job places and
++  up to three builders each hold an `explore gpu --wait` job: free a job (`job_kill`) as soon as you are done with it.
+
+##### logs/dsh/subagents/kda.md (against its source)
+@@ -23,2 +23,2 @@
+-**Load first:** `serving-kernels` (`{{cli:skills_dir}}serving-kernels/SKILL.md`: pricing a kernel, the kernels SGLang
+-and the field have here, `kbench`), then `ncu-report-skill` (`{{cli:skills_dir}}ncu-report-skill/SKILL.md`) before you
++**Load first:** `serving-kernels` (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-kernels/SKILL.md`: pricing a kernel, the kernels SGLang
++and the field have here, `kbench`), then `ncu-report-skill` (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/ncu-report-skill/SKILL.md`) before you
+@@ -26,2 +26,2 @@
+-(`{{cli:skills_dir}}KernelWiki/SKILL.md`) for the kernel class, and `serving-fusion`
+-(`{{cli:skills_dir}}serving-fusion/SKILL.md`) when small kernels and host gaps between graph replays bind the step.
++(`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/KernelWiki/SKILL.md`) for the kernel class, and `serving-fusion`
++(`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-fusion/SKILL.md`) when small kernels and host gaps between graph replays bind the step.
+@@ -141,2 +141,2 @@
+-A short report, not a narrative.{{cli:report_filing by="kda [--design
+-P<k>]"}}
++A short report, not a narrative. On dsh nothing is filed for you: end by running `explore report --by kda [--design
++P<k>]` with your report on stdin.
+
+##### logs/dsh/subagents/lmcache-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/<name>/SKILL.md`.
+@@ -263 +263,2 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server. On dsh the session has 10 job places and
++  up to three builders each hold an `explore gpu --wait` job: free a job (`job_kill`) as soon as you are done with it.
+
+##### logs/dsh/subagents/prior-art.md (against its source)
+@@ -19 +19 @@
+-**Load first:** the `serving-research` skill (`{{cli:skills_dir}}serving-research/SKILL.md`): `refs` over the related
++**Load first:** the `serving-research` skill (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-research/SKILL.md`): `refs` over the related
+@@ -101,2 +101,2 @@
+-Short, and in this shape.{{cli:report_filing by="prior-art
+-[--design P<k>]"}}
++Short, and in this shape. On dsh nothing is filed for you: end by running `explore report --by prior-art
++[--design P<k>]` with your report on stdin.
+
+##### logs/dsh/subagents/reviewer.md (against its source)
+@@ -13 +13 @@
+-**Load first:** `{{cli:skills_dir}}serving-plan/patterns.md`: one page of how earlier engagements won and lost their
++**Load first:** `<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/patterns.md`: one page of how earlier engagements won and lost their
+@@ -15 +15 @@
+-it is unclear, `{{cli:skills_dir}}serving-plan/SKILL.md` says how the design manager reads runs, designs and the stack.
++it is unclear, `<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/SKILL.md` says how the design manager reads runs, designs and the stack.
+@@ -53 +53 @@
+-parts run together (`{{cli:skills_dir}}serving-plan/leap.md`). Its runs before that are milestones: do not call it
++parts run together (`<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/serving-plan/leap.md`). Its runs before that are milestones: do not call it
+
+##### logs/dsh/subagents/sglang-engineer.md (against its source)
+@@ -9 +9 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-deepseek-or/logs/dsh/skills/<name>/SKILL.md`.
+@@ -287 +287,2 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server. On dsh the session has 10 job places and
++  up to three builders each hold an `explore gpu --wait` job: free a job (`job_kill`) as soon as you are done with it.
+
+##### stdin (against its source)
+@@ -1,4 +1,20 @@
+----
+-name: serving-plan
+-description: "Loaded for you at the start and after every compaction: the design manager (`explore`), this engagement's only planner and notes. Return to it when you choose what to do next, read a run, give a design to a builder, or are about to close one. reference.md beside it has the detail; designs.md maps what a run shows to the designs that address it."
+----
++=== session
++# Before you start
++
++You are running under the S800 harness. Your system prompt already describes what it gives you; the three things to
++act on now are:
++
++1. **Invoke the `serving-engagement` and `serving-specialize` skills** before your first change (the harness holds
++   the first edit until both are loaded). They are how an engagement of this kind is run — the budget, the traffic,
++   profiling, prior art and kernels — and what won and failed here before.
++2. **Run `explore`.** It is your only planner and your only notes: the candidate designs for this model, config tuning
++   among them, each with a gain estimate. Add your own, choose the next from it, plan every traffic run with `explore
++   work`, and say what you are doing with `explore now`. Ideas, steps, facts and failures go in as they happen. The
++   `serving-plan` skill below is how to use it; it is put back in front of you after every compaction.
++3. **Lead the engineering yourself.** Build the design on the critical path with your own hands, and give designs
++   independent of it to builders: `explore build P<k> --by <engineer>`, started in the background (at most three at
++   once). Delegate what runs beside your work or would fill your context: the field to `prior-art`, a kernel priced to
++   `kda`, new designs and critique to `designer`. A lookup that one `refs grep` or one file read answers, do yourself.
++
++## The serving-plan skill (loaded for you)
++
+@@ -106 +122 @@
+-  with `explore report --by <name>`{{cli:subagent_reports}}.
++  with `explore report --by <name>` (on dsh each files its own; nothing is filed for it).
+@@ -124,0 +141,29 @@
++
++## This harness learns across engagements
++
++What you record in `explore` is read after the engagement by the process that improves this harness for later ones.
++It reads failures with their causes and preconditions, designs with their basis and closure scope, and the designer's
++critique. It never reads prose notes, and it takes only what transfers. So write the cause of a failure as the
++condition it needs ("ReplaySSM needs a KDA model in this release") rather than a verdict on the idea, and give each
++closure its scope. The failure library earlier engagements built is in the serving-plan skill's `failures.md` and `negatives.md`, and how
++whole engagements won and lost their hours is in its `patterns.md`.
++
++The engagement brief follows. It is the goal; the skill is how to reach it.
++
++--- the engagement brief follows ---
++
++THE-BRIEF-TEXT
++=== session
++THE-ENVIRONMENT-CONTEXT
++
++Your session ended while the engagement is still open, so it has been restarted. The harness cannot tell
++whether you chose to stop or something cut you off; if it was the latter, a command may have been
++interrupted -- a server still coming up, a measurement whose result you never read, a file half written.
++There are 14 minutes left. Check the state of <ROOT>/w/s800-old-deepseek-or/work and anything you had running before
++trusting your memory of it, then continue with the most valuable next step toward the goal in
++<ROOT>/brief.md. If instead you are genuinely done, say so rather than stopping silently, so the
++engagement ends on your decision.
++
++Background jobs ended with the previous session: a server or measurement started as a job is gone, and one started
++with setsid may still be running. Check its PID file and the port before you start it again.
++Do not repeat an operation that already completed; finish what was interrupted.
+

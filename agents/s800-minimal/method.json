@@ -1,0 +1,23 @@
+{
+  "method": {"id": "s800-minimal", "version": "2026-11-07"},
+  "about": "What the minimal arm installs, read by agents/_lib/cli for the CLI that runs it: two reference skills, its rules (CLAUDE.md, composed into the always-on file by run.sh), and its hooks. No subagents, no tools, no learned layer, no method words beyond the preface's. It runs on the CLIs it was compared on.",
+  "clis": ["claude-code", "deepseek"],
+  "default_cli": "claude-code",
+  "context": "CLAUDE.md",
+  "skills": ["skills"],
+  "external_skills": {"env": "KDA_SKILLS_DIR", "default": "/opt/kda-skills"},
+  "skill_names": ["ncu-report-skill"],
+  "hooks": {"program": "hooks.py", "subagent_tool_use": false},
+  "preface": {
+    "words": {
+      "texts": "These instructions",
+      "texts_noun": "instructions",
+      "long_commands": false
+    },
+    "notes": [
+      {"file": "preface/harness-notes.md", "unless": "hook_notes_native"},
+      {"file": "preface/context-window.md", "if": "compacts_silently"}
+    ]
+  },
+  "vocab": {}
+}

@@ -1,0 +1,32 @@
+# qwen3.5-9b-h200nvl-agentx-v2: serve Qwen3.5-9B on 1 × NVIDIA H200 NVL (141 GB) for the `agentx-cc-256k-v2`
+# workload: the same model and traffic as the Modal task of this model, moved to the maintainers' H200 NVL, as the
+# S800 training task.
+#
+# The four lines below are the whole recipe. Everything else about this task -- the reference measurements per
+# seed, the faithfulness probes, the test bands -- is measured on this hardware (a local H200 NVL, through the local
+# backend) and lives in the dataset entry, not here. Build and push it with tools/task_build.py once measured.
+model = "qwen3.5-9b"
+hardware = "local-h200-nvl-sglang-0.5.22"
+traffic = "agentx-cc-256k-v2"
+tests = ["math500", "stress-longctx", "usage-audit", "longctx-256k", "toolcall"]
+hours = 12
+# The SLO below is the customer's requirement and is REPORTED, not gated: acceptance measures it on every grader
+# seed beside income, and the run's result is the pair (SLO met?, income) per seed. Completion, faithfulness and
+# the tests still gate and still zero the reward.
+slo_gate = false
+
+# The SLO is the CUSTOMER'S requirement for this model, the same limits as the Modal task of this model: it belongs
+# to the model and the traffic, not to the GPU. On this GPU the stock server clears it with more room, which is
+# information the agent can read in reference_measurements.by_seed, not a reason to tighten the bar.
+[slo]
+ttft_s = { percentile = 90, max = 1.7 }
+stream_tokens_per_s = { percentile = 10, min = 40.0 }
+
+[eval]
+ready_timeout_s = 1200
+traffic_timeout_s = 1800
+test_timeout_s = { math500 = 5400, "stress-longctx" = 3600, "usage-audit" = 1800, "longctx-256k" = 3600, toolcall = 3600 }
+estimate_min = { traffic = 66, tests = 60, "traffic+tests" = 126 }   # traffic: 3 grader seeds x (900 s + drain + start)
+
+[traffic_params]
+duration_s = 900                        # the window in which sessions start; the same convention as every v2 task

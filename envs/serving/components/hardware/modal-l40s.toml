@@ -1,0 +1,11 @@
+# The engine (SGLang's image and version) is components/engine.toml's, the one pin every task shares.
+environment = "modal"
+gpu_type = "L40S"                         # Modal's exact string. "L40" is NOT offered: the client accepts it
+                                          # and the server answers "L40 is not a valid GPU type".
+gpu_desc = "1 × NVIDIA L40S (45 GB)"      # nvidia-smi reports 46,068 MiB
+gpus = 1
+cpus = 12                                 # between the L4 box (8) and the 27B box (16): a 9B loads faster
+memory_mb = 65536
+# SGLang 0.5.22 provides `--mamba-full-memory-ratio` so hybrid Qwen3.5 checkpoints can partition memory between the
+# Mamba state pool and the KV cache.
+reference_args = ""

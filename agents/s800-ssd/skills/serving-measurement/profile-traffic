@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Profile the running server on live traffic: torch-profiler traces of its decode and prefill steps, read by `roofline step`.
+
+    profile-traffic                       3 windows of --steps forward steps, 60 s apart, each split into decode and
+                                          prefill; one merged summary per stage (step-weighted) beside the windows
+    profile-traffic --windows 1           single capture window (--every S spaces multiple windows)
+    profile-traffic --stage decode        only the decode part (or prefill): a design is compared with the stage it changes
+    profile-traffic --steps 40 --out DIR  longer windows, kept in DIR (default $TASK_WORKDIR/profile/<timestamp>)
+    profile-traffic --no-step             capture only, and print the trace paths
+    profile-traffic --by-stage            let SGLang split the stages itself (profile_by_stage); read the caveat below
+    profile-traffic --field KEY=VALUE     add or override a /start_profile field (VALUE is JSON when it parses); --drop KEY
+    profile-traffic --with-stack          also record Python stacks (slower; only eager kernels get frames, see below)
+
+Run it while a traffic run is going, after the first decode batches: a profile of an idle server describes nothing. It
+refuses when nothing listens on 127.0.0.1:$SE_PORT and when the server reports no running request (`--force` skips that
+check). It never stops or restarts the server: it posts /start_profile with num_steps, so the server stops recording by
+itself, and posts /stop_profile only if no trace appeared in half the timeout.
+
+The profiler slows the server while it records, so absolute times are not valid, and shares only roughly: its cost is
+on the host, so it inflates the gaps and eager regions more than graph-replayed kernels (read the gap from the device
+timer, SGLANG_ENABLE_METRICS_DEVICE_TIMER=1). Do not
+judge a change from a profile: judge it on paired traffic runs.
+
+A window is a sample: 20 steps are about a second of a 900 s run, and the traffic changes over a run (batch sizes,
+prefix lengths, the prefill/decode mix). Several windows spread over the run sample more of it; `roofline run`'s
+counters cover the whole window at phase level, and the design manager multiplies the two: each kernel family's share
+of the run's GPU time is its phase's share (counters) times the family's share of that phase (profile).
+
+How the split works: SGLang 0.5.22 and later wrap every forward pass in a span `step[KIND bs=N toks=T]` (KIND is
+DECODE, VERIFY, DRAFT or EXTEND), and the trace keeps a GPU copy of each span that covers the kernels it launched, CUDA
+graph replays included. Decode is the DECODE and VERIFY spans and the draft model's DRAFT spans; prefill is EXTEND (and
+MIXED), with the draft model's DRAFT span that extends a prefill (it carries toks=). A kernel belongs to the span it runs
+in, and a kernel between spans to the span before it. Each stage's kernels and spans, names and shapes kept, are written
+to their own trace with the other stage's steps cut out of the timeline, so `roofline step` reads per-step times, the
+forwards by batch size, and the gaps of that stage alone. This needs no Python stacks, so with_stack is off by default.
+
+An older SGLang has no step spans. Then the split falls back to Python frames, which need --with-stack: a kernel belongs
+to the step whose frame launched it (a CUPTI correlation id joins the two), and --decode-match/--prefill-match say which
+frames mark a step. Frames only exist for kernels launched eagerly: a kernel replayed from a CUDA graph (most of a decode
+step) carries only the graph launch, never the Python function that captured it, so --with-stack cannot attribute it.
+
+Caveat on --by-stage: SGLang's own split (0.5.x and later) starts a recording on the first prefill and on the first decode
+step it sees. On traffic where both kinds run, it can be asked to start a second recording while one is running; it is
+safest on an otherwise quiet server. The default window does not have that problem.
+"""
+import argparse
+import contextlib
+import bisect
+import gzip
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+WORKDIR = Path(os.environ.get("TASK_WORKDIR", "/workspace"))
+# The frame fallback (with --with-stack only). Before 0.5.22: cuda_graph_runner replay / forward_decode, and
+# forward_extend / piecewise replay. 0.5.22 moved runners to model_executor/runner/: decode_cuda_graph_runner.execute,
+# prefill_cuda_graph_runner.execute, eager_runner._execute_decode / _execute_extend.
+DECODE = (r"(?<!piecewise_)cuda_graph_runner\.py\(\d+\): replay$|: forward_decode$"
+          r"|decode_cuda_graph_runner\.py\(\d+\): execute$|eager_runner\.py\(\d+\): _execute_decode$")
+PREFILL = (r": forward_extend$|: forward_split_prefill$|piecewise_cuda_graph_runner\.py\(\d+\): replay$"
+           r"|prefill_cuda_graph_runner\.py\(\d+\): execute$|eager_runner\.py\(\d+\): _execute_extend$")
+LAUNCH_CATS = ("cuda_runtime", "cuda_driver")
+GPU_CATS = ("kernel", "gpu_memcpy", "gpu_memset")
+
+
+def http(base, path, body=None, timeout=10):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(base + path, data=data, method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json"} if data else {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read().decode(errors="replace")
+
+
+def listening(host, port):
+    try:
+        socket.create_connection((host, port), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def find_running(obj):
+    """The running-request counts anywhere in a JSON answer; None when it carries none."""
+    found = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("num_running_reqs", "num_running_requests", "running_reqs") and isinstance(v, (int, float)):
+                found.append(v)
+            else:
+                sub = find_running(v)
+                if sub is not None:
+                    found.append(sub)
+    elif isinstance(obj, list):
+        found += [x for x in (find_running(v) for v in obj) if x is not None]
+    return sum(found) if found else None
+
+
+def running_requests(base):
+    """(running requests, where the number came from), or (None, why not)."""
+    try:
+        _, text = http(base, "/metrics", timeout=5)
+        vals = [float(line.rsplit(None, 1)[-1]) for line in text.splitlines()
+                if line.startswith("sglang:num_running_reqs") and not line.startswith("#")]
+        if vals:
+            return sum(vals), "/metrics"
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+    for path in ("/v1/loads", "/get_load", "/server_info", "/get_server_info"):
+        try:
+            _, text = http(base, path, timeout=10)
+            n = find_running(json.loads(text))
+            if n is not None:
+                return n, path
+        except (OSError, ValueError, urllib.error.URLError):
+            continue
+    return None, "neither /metrics nor the load endpoints report running requests"
+
+
+def parse_field(text):
+    key, _, value = text.partition("=")
+    try:
+        return key, json.loads(value)
+    except ValueError:
+        return key, value
+
+
+def traces(out):
+    return {p: p.stat().st_size for p in out.rglob("*.trace.json.gz")}
+
+
+def stage_of(path):
+    name = path.name.upper()
+    return "decode" if "-DECODE" in name else "prefill" if "-EXTEND" in name or "-PREFILL" in name else None
+
+
+def wait_for_traces(args, base, out, before, wanted):
+    """New trace files, once their sizes hold still for two polls."""
+    began, stopped, last = time.time(), False, {}
+    while time.time() - began < args.timeout:
+        now = {p: s for p, s in traces(out).items() if p not in before and s > 0}
+        steady = {p for p, s in now.items() if last.get(p) == s}
+        last = now
+        have = {stage_of(p) for p in steady}
+        if steady and steady == set(now) and (not args.by_stage or wanted <= have):
+            return sorted(steady)
+        if not stopped and time.time() - began > args.timeout / 2 and not now:
+            print("No trace yet at half the timeout: posting /stop_profile to flush it (the server keeps running).")
+            try:
+                http(base, "/stop_profile", body={}, timeout=60)
+            except (OSError, urllib.error.URLError) as e:
+                print(f"  /stop_profile: {e}")
+            stopped = True
+        time.sleep(1)
+    return sorted(p for p in last if p not in before)
+
+
+def load_events(path):
+    with (gzip.open if str(path).endswith(".gz") else open)(path, "rt") as f:
+        return json.load(f)["traceEvents"]
+
+
+def merge(spans):
+    out = []
+    for s, e in sorted(spans):
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def inside(intervals, starts, t):
+    i = bisect.bisect_right(starts, t) - 1
+    return i if i >= 0 and t <= intervals[i][1] else None
+
+
+def split(events, decode_rx, prefill_rx):
+    """{stage: (kernel events, [(step window start, end)])}: each GPU event goes to the step whose frame launched it."""
+    frames = {"decode": [], "prefill": []}
+    for e in events:
+        if e.get("ph") == "X" and "dur" in e:
+            name = str(e.get("name", ""))
+            if prefill_rx.search(name):
+                frames["prefill"].append((e["ts"], e["ts"] + e["dur"]))
+            elif decode_rx.search(name):
+                frames["decode"].append((e["ts"], e["ts"] + e["dur"]))
+    steps = {k: merge(v) for k, v in frames.items()}
+    starts = {k: [s for s, _ in v] for k, v in steps.items()}
+    owner = {}
+    for e in events:
+        corr = (e.get("args") or {}).get("correlation")
+        if e.get("cat") in LAUNCH_CATS and corr is not None:
+            for stage in ("prefill", "decode"):
+                i = inside(steps[stage], starts[stage], e["ts"])
+                if i is not None:
+                    owner[corr] = (stage, i)
+                    break
+    got = {"decode": {}, "prefill": {}}
+    for e in events:
+        corr = (e.get("args") or {}).get("correlation")
+        if e.get("cat") in GPU_CATS and corr in owner:
+            stage, i = owner[corr]
+            got[stage].setdefault(i, []).append(e)
+    result = {}
+    for stage, by_step in got.items():
+        windows = [(min(k["ts"] for k in ks), max(k["ts"] + k["dur"] for k in ks)) for _, ks in sorted(by_step.items())]
+        result[stage] = ([k for _, ks in sorted(by_step.items()) for k in ks], windows)
+    return result
+
+
+def load_roofline():
+    """roofline, beside this file, for its step-span reader: the two tools must agree on what a step is."""
+    here = Path(__file__).resolve().parent / "roofline"
+    if not here.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_loader("roofline_tool", importlib.machinery.SourceFileLoader("roofline_tool", str(here)))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def span_split(events, spans, owner_of):
+    """{stage: (GPU events, [step windows], [its forwards])} from the engine's step spans. A GPU event belongs to the
+    span it starts in, or else to the last span that started before it (the glue between forwards); one before the first
+    span, or after the last one ends, belongs to no stage. Each forward's window runs to the next forward's start."""
+    starts = [s["start"] for s in spans]
+    got = {"decode": [], "prefill": []}
+    for e in events:
+        if e.get("cat") not in GPU_CATS or "dur" not in e:
+            continue
+        i = owner_of(spans, starts, e["ts"])
+        if i is None:
+            i = bisect.bisect_right(starts, e["ts"]) - 1
+            if i < 0 or (i == len(spans) - 1 and e["ts"] > spans[i]["end"]):
+                continue
+        if spans[i]["stage"] in got:
+            got[spans[i]["stage"]].append(e)
+    result = {}
+    for stage, kernels in got.items():
+        mine = [i for i, s in enumerate(spans) if s["stage"] == stage]
+        windows = [(spans[i]["start"], spans[i + 1]["start"] if i + 1 < len(spans) else spans[i]["end"]) for i in mine]
+        result[stage] = (kernels, windows, [spans[i] for i in mine])
+    return result
+
+
+def shapes(forwards):
+    """{"VERIFY bs=7": count, ...}: the forwards a stage ran, by kind and shape."""
+    out = {}
+    for s in forwards:
+        key = f"{s['kind']} bs={s['bs']}" + (f" toks={s['toks']}" if s["toks"] is not None else "")
+        out[key] = out.get(key, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+
+def compact(kernels, windows, other, forwards=None, launches=()):
+    """This stage's events with the other stage's step windows cut out of the timeline, and one step mark per step. With
+    step spans, the stage's spans are kept (name, bs, toks) and the marks sit at its target forwards; the graph launches
+    of its kernels are kept so `roofline step` can still say how much ran from a graph."""
+    cut = merge(other)
+    cut_starts = [s for s, _ in cut]
+    before = [0.0]
+    for s, e in cut:
+        before.append(before[-1] + (e - s))
+
+    def shift(t):
+        i = bisect.bisect_right(cut_starts, t)
+        removed = before[i]
+        if i and t < cut[i - 1][1]:          # inside a cut window: land on its start
+            removed -= cut[i - 1][1] - t
+        return t - removed
+
+    out = [dict(k, ts=shift(k["ts"])) for k in kernels]
+    if forwards is None:
+        marks = [s for s, _ in windows]
+    else:
+        marks = [f["start"] for f in forwards if f["target"]]
+        out += [{"ph": "X", "cat": "gpu_user_annotation", "name": f["name"], "ts": shift(f["start"]),
+                 "dur": f["end"] - f["start"], "pid": 0, "tid": 0, "args": {"External id": f.get("ext")}} for f in forwards]
+    out += [{"ph": "X", "cat": "user_annotation", "name": "scheduler.get_next_batch_to_run", "ts": shift(s), "dur": 1,
+             "pid": 0, "tid": 0} for s in marks]
+    corrs = {(k.get("args") or {}).get("correlation") for k in kernels}
+    out += [dict(e, ts=shift(e["ts"])) for e in launches if (e.get("args") or {}).get("correlation") in corrs]
+    return out
+
+
+def write_trace(path, events, meta):
+    with gzip.open(path, "wt") as f:
+        json.dump({"traceEvents": events, "profile_traffic": meta}, f)
+
+
+def roofline_cmd():
+    found = shutil.which("roofline")
+    if found:
+        return [found]
+    here = Path(__file__).resolve().parent / "roofline"
+    return [sys.executable, str(here)] if here.is_file() else None
+
+
+def squeeze(text, top):
+    """roofline step's summary, short: the step lines, the forwards by shape, the top kernels, the families, the unknown
+    kernels and the launch-latency line. Each table keeps its first rows: `top` kernels, 4 shapes, 6 families."""
+    keep, rows, cap = [], 0, 0
+    for line in text.splitlines():
+        if not line.strip():
+            cap = 0
+            continue
+        head = line.lstrip()
+        if head.startswith("stage ") and "forward" in head:
+            keep.append(line)
+            rows, cap = 0, 4
+            continue
+        if head.startswith("ms/step"):
+            keep.append(line)
+            rows, cap = 0, (6 if "owner" in head else top)
+            continue
+        if cap:
+            if head.startswith(("step ms runs", "... and", "Outside every", "Unknown to", "Kernels under")):
+                cap = 0
+            else:
+                rows += 1
+                if rows <= cap:
+                    keep.append(line)
+                continue
+        if line.startswith(("A kernel at its roofline", "step ms runs", "By family (", "Decode and prefill steps are timed")):
+            continue
+        keep.append(line)
+    return keep
+
+
+def split_trace(events, primary, out, wanted, args):
+    """{stage: path of its own trace}: by the engine's step spans, or by Python frames on an SGLang without them."""
+    rl = load_roofline()
+    spans = rl.step_spans(events) if rl and events else []
+    launches = [e for e in events if e.get("cat") in LAUNCH_CATS and str(e.get("name", "")).startswith("cudaGraphLaunch")]
+    stage_traces = {}
+    if spans:
+        parts = span_split(events, spans, rl.owner_of)
+        for stage in sorted(wanted):
+            kernels, windows, forwards = parts.get(stage, ([], [], []))
+            if not kernels:
+                continue
+            other = parts.get("prefill" if stage == "decode" else "decode", ([], [], []))[1]
+            path = out / f"{stage}.trace.json.gz"
+            meta = {"source": str(primary), "stage": stage, "split": "step spans",
+                    "steps": sum(1 for f in forwards if f["target"]), "shapes": shapes(forwards)}
+            write_trace(path, compact(kernels, windows, other, forwards, launches), meta)
+            stage_traces[stage] = path
+    else:
+        parts = split(events, re.compile(args.decode_match), re.compile(args.prefill_match)) if events else {}
+        for stage in sorted(wanted):
+            kernels, windows = parts.get(stage, ([], []))
+            if not kernels:
+                continue
+            other = parts.get("prefill" if stage == "decode" else "decode", ([], []))[1]
+            path = out / f"{stage}.trace.json.gz"
+            write_trace(path, compact(kernels, windows, other), {"source": str(primary), "stage": stage, "split": "frames",
+                                                                 "steps": len(windows)})
+            stage_traces[stage] = path
+    if not stage_traces:
+        why = ("it could not be read" if not events else "no step[...] span (an SGLang before 0.5.22?) and no frame matched"
+               + ("" if args.with_stack else "; --with-stack records the frames the fallback needs"))
+        print(f"Could not split {primary.name} by stage: {why}. Reading it whole.")
+        stage_traces["window"] = primary
+    return stage_traces
+
+
+def mark_profiled(t0, t1, out):
+    """Tell the design manager the profiler ran, so the traffic run it slowed is filed as profiled, not as income."""
+    try:
+        marks = WORKDIR / "explore" / "profiled.jsonl"
+        marks.parent.mkdir(parents=True, exist_ok=True)
+        with open(marks, "a") as f:
+            f.write(json.dumps({"t0": t0 - 5, "t1": t1 + 5, "out": str(out)}) + "\n")
+    except OSError:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--steps", type=int, default=20, help="forward steps to record (per stage with --by-stage); default 20")
+    ap.add_argument("--stage", choices=("decode", "prefill", "both"), default="both")
+    ap.add_argument("--out", help="where the traces go (default $TASK_WORKDIR/profile/<timestamp>)")
+    ap.add_argument("--no-step", action="store_true", help="capture only; skip `roofline step`")
+    ap.add_argument("--by-stage", action="store_true", help="SGLang's profile_by_stage instead of one split window")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("SE_PORT", 8000)))
+    ap.add_argument("--timeout", type=float, default=300, help="seconds to wait for the trace files (default 300)")
+    ap.add_argument("--wait-traffic", type=float, default=10, help="seconds to wait for a running request (default 10)")
+    ap.add_argument("--force", action="store_true", help="profile even when the server reports no running request")
+    ap.add_argument("--field", action="append", default=[], metavar="KEY=VALUE", help="add or override a request field")
+    ap.add_argument("--drop", action="append", default=[], metavar="KEY", help="leave a request field out")
+    ap.add_argument("--with-stack", action="store_true",
+                    help="record Python stacks too (off by default: it slows the server, the step-span split does not need "
+                         "it, and kernels replayed from a CUDA graph carry no frames anyway); needed only for the frame "
+                         "fallback on an SGLang without step spans")
+    ap.add_argument("--decode-match", default=DECODE, help="frame fallback: regex on a trace frame that marks a decode step")
+    ap.add_argument("--prefill-match", default=PREFILL, help="frame fallback: regex on a trace frame that marks a prefill step")
+    ap.add_argument("--top", type=int, help="kernels shown per stage (default 6 for both stages, 12 for one)")
+    ap.add_argument("--windows", type=int, default=3, help="profile windows spread over the run (default 3)")
+    ap.add_argument("--every", type=float, default=60, help="seconds between the starts of two windows (default 60)")
+    args = ap.parse_args()
+    if args.windows <= 1:
+        return capture(args)
+    out = Path(args.out or WORKDIR / "profile" / time.strftime("%Y%m%d-%H%M%S")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    done = []
+    for i in range(args.windows):
+        began = time.time()
+        print(f"== window {i + 1} of {args.windows}")
+        sub = argparse.Namespace(**{**vars(args), "out": str(out / f"w{i + 1}"), "quiet": i < args.windows - 1})
+        code = capture(sub)
+        if code not in (0, None):
+            print(f"window {i + 1} ended with {code}; merging what was recorded")
+            break
+        done.append(out / f"w{i + 1}")
+        if i < args.windows - 1:
+            time.sleep(max(0.0, args.every - (time.time() - began)))
+    merged = merge_summaries(done, out)
+    for stage, (path, summ) in sorted(merged.items()):
+        fam = summ.get("family_ms") or {}
+        total = sum(fam.values()) or 1.0
+        top = sorted(fam.items(), key=lambda kv: -kv[1])[:8]
+        print(f"== {stage}, {summ['windows']} windows, {summ['steps']} steps (merged: {path})")
+        print("   " + "; ".join(f"{k} {v / total:.0%}" for k, v in top))
+    return 0
+
+
+def merge_summaries(dirs, out):
+    """{stage: (path, summary)}: each stage's window summaries merged, step-weighted, into out/<stage>.trace.summary.json
+    (the file the design manager reads first)."""
+    merged = {}
+    for stage in ("decode", "prefill"):
+        rows = []
+        for d in dirs:
+            with contextlib.suppress(OSError, ValueError):
+                rows.append(json.loads((d / f"{stage}.trace.summary.json").read_text()))
+        if not rows:
+            continue
+        weights = [max(1, r.get("steps") or 1) for r in rows]
+        total = sum(weights)
+
+        def blend(dicts):
+            acc = {}
+            for d, w in dicts:
+                for k, v in (d or {}).items():
+                    if isinstance(v, dict):
+                        acc.setdefault(k, []).append((v, w))
+                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                        acc[k] = acc.get(k, 0.0) + (v if k == "steps" else v * w)
+            res = {}
+            for k, v in acc.items():
+                res[k] = blend(v) if isinstance(v, list) else (int(v) if k == "steps" else round(v / total, 4))
+            return res
+
+        summ = blend([(r, w) for r, w in zip(rows, weights)])
+        summ.update({"trace": [r.get("trace") for r in rows], "windows": len(rows), "steps": total})
+        path = out / f"{stage}.trace.summary.json"
+        path.write_text(json.dumps(summ, indent=1))
+        merged[stage] = (path, summ)
+    return merged
+
+
+def capture(args):
+    """One profile window: record, split by stage, and read each stage with `roofline step` (which writes the summary)."""
+
+    base = f"http://{args.host}:{args.port}"
+    if not listening(args.host, args.port):
+        sys.exit(f"Refused: no server listens on {args.host}:{args.port}. Start the server and the traffic, wait for the "
+                 f"first decode batches, then profile.")
+    if not args.force:
+        n, source = running_requests(base)
+        deadline = time.time() + args.wait_traffic
+        while n == 0 and time.time() < deadline:
+            time.sleep(1)
+            n, source = running_requests(base)
+        if n == 0:
+            sys.exit(f"Refused: the server reports no running request ({source}). Profile while traffic runs, after its "
+                     f"first decode batches; a trace of an idle server describes nothing. --force skips this check.")
+        if n is None:
+            print(f"Warning: cannot tell whether traffic is running ({source}); profiling anyway.")
+
+    out = Path(args.out or WORKDIR / "profile" / time.strftime("%Y%m%d-%H%M%S")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    before = set(traces(out))
+    body = {"output_dir": str(out), "num_steps": args.steps, "activities": ["CPU", "GPU"],
+            "profile_by_stage": bool(args.by_stage), "record_shapes": True, "with_stack": bool(args.with_stack)}
+    for f in args.field:
+        key, value = parse_field(f)
+        body[key] = value
+    for key in args.drop:
+        body.pop(key, None)
+    try:
+        status, text = http(base, "/start_profile", body=body, timeout=60)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"/start_profile answered {e.code}: {e.read().decode(errors='replace')[:300]}\n"
+                 f"Sent: {json.dumps(body)}\nA field this SGLang does not know can be left out with --drop KEY.")
+    except (OSError, urllib.error.URLError) as e:
+        sys.exit(f"/start_profile failed: {e}")
+    print(f"Recording {args.steps} steps{' per stage' if args.by_stage else ''} into {out}")
+    wanted = {"decode", "prefill"} if args.stage == "both" else {args.stage}
+    began = time.time()
+    found = wait_for_traces(args, base, out, before, wanted)
+    mark_profiled(began, time.time(), out)
+    if not listening(args.host, args.port):
+        print("Warning: the server no longer listens. Read its log before anything else.")
+    if not found:
+        sys.exit(f"No trace appeared in {out} within {args.timeout:.0f} s. The server log says where it wrote, or why not.")
+
+    stage_traces = {}
+    if args.by_stage:
+        for p in found:
+            if stage_of(p) in wanted:
+                stage_traces.setdefault(stage_of(p), p)
+    else:
+        primary = next((p for p in found if "TP-0" in p.name), found[0])
+        events = None
+        for _ in range(3):
+            try:
+                events = load_events(primary)
+                break
+            except (OSError, EOFError, ValueError):
+                time.sleep(3)
+        stage_traces = split_trace(events or [], primary, out, wanted, args)
+
+    print("Traces: " + ", ".join(str(p) for p in found))
+    if args.no_step:
+        for stage, p in stage_traces.items():
+            print(f"  {stage}: {p}")
+        return 0
+    cmd = roofline_cmd()
+    if not cmd:
+        print("roofline is not on PATH; read the traces with `roofline step TRACE`.")
+        return 0
+    top = args.top or (6 if len(stage_traces) > 1 else 12)
+    for stage in [s for s in ("decode", "prefill", "window") if s in stage_traces] + sorted(set(stage_traces) - {"decode", "prefill", "window"}):
+        p = stage_traces[stage]
+        got = subprocess.run(cmd + ["step", str(p)], capture_output=True, text=True, timeout=600)
+        if getattr(args, "quiet", False):
+            continue
+        print(f"== {stage}: roofline step {p}")
+        print("\n".join(squeeze(got.stdout, top)) or got.stderr.strip()[-300:])
+    missing = wanted - set(stage_traces)
+    if missing and "window" not in stage_traces:
+        print(f"No {' or '.join(sorted(missing))} step in this window" + ("; record more --steps." if not args.by_stage else "."))
+    print("To kda: one line of symptom (stage, kernel or gap, its share of the step) and the trace path above.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

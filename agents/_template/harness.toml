@@ -1,0 +1,21 @@
+name = "TEMPLATE"                      # directory name; what --agent takes
+description = "One line: which agent, how it is driven."
+
+[config]                               # defaults, overridable with runner --set key=value; reaches run.sh as $AGENT_CONFIG (JSON)
+version = "0.0.0"                      # pin the CLI version install.sh installs
+model = "provider/model"
+# base_url = "https://..."
+# effort = "high"
+# max_budget_usd = 200
+
+[secrets]                              # variable in the sandbox = where the runner reads it on the host
+# PROVIDER_API_KEY = { file = "~/.provider_api_key", env = "PROVIDER_API_KEY" }
+#
+# Or a list, when one variable can be served by several providers. The entry whose match_base_url appears in the
+# run's configured base_url wins, so `--set base_url=...` picks up the matching key by itself; an entry with no
+# match_base_url is a fallback, and the last is a sensible default for a config naming no base_url at all.
+# AGENT_API_KEY = [
+#     { match_base_url = "openrouter.ai", env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+#     { match_base_url = "fireworks.ai",  env = "FIREWORKS_API_KEY",  file = "~/.fireworks_api_key" },
+#     { env = "AGENT_API_KEY" },
+# ]

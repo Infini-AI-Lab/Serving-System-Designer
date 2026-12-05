@@ -1,0 +1,331 @@
+##### AGENT_CONFIG
+{
+ "base_url": "http://127.0.0.1:1/inf",
+ "context_window": 1048576,
+ "dsh_foreground_s": 5,
+ "dsh_version": "0.2.1-rc.5",
+ "effort": "max",
+ "harness": "deepseek",
+ "job_wait_max_s": 600,
+ "max_budget_usd": 0,
+ "max_retries": 1,
+ "min_start_credit_usd": 15,
+ "model": "acme/deepseek-x",
+ "openrouter_routing": {
+  "allow_fallbacks": false,
+  "order": [
+   "deepseek",
+   "deepinfra/fp8"
+  ]
+ },
+ "price_usd_per_mtok": [],
+ "resume_after_finish": true,
+ "web_search_max": 400
+}
+
+##### argv
+--profile headless --json -
+--profile headless --json --session-id session-main -
+
+##### the CLI's environment, beyond the test's (values only where they are settings)
+AGENT_API_KEY
+AGENT_CONFIG
+AGENT_LOGS
+DSH_HOME=<ROOT>/w/minimal-deepseek/logs/dsh
+DSH_PERMISSION_MODE=danger-full-access
+DSH_PROFILE_HOME
+HTTPS_PROXY
+KDA_SKILLS_DIR
+OLDPWD
+SE_SCRATCH
+TASK_CONTEXT
+TASK_CONTRACT
+TASK_DEADLINE
+TASK_DONE_CMD
+TASK_INSTRUCTION
+TASK_WORKDIR
+https_proxy
+
+##### settings.json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-minimal/hooks.py stop", "timeout": 3600}]}], "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-minimal/hooks.py post-tool-use", "timeout": 3600}]}], "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-minimal/hooks.py pre-tool-use", "timeout": 3600}]}], "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-minimal/hooks.py session-start", "timeout": 3600}]}]}}
+
+##### dsh/hooks.json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py <REPO>/agents/s800-minimal/hooks.py stop", "timeout": 3600}]}], "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py <REPO>/agents/s800-minimal/hooks.py post-tool-use", "timeout": 3600}]}], "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py <REPO>/agents/s800-minimal/hooks.py pre-tool-use", "timeout": 3600}]}], "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py <REPO>/agents/s800-minimal/hooks.py session-start", "timeout": 3600}]}]}}
+
+##### cordis.patch.yml
+[
+ {
+  "id": "llm-pi-ai",
+  "config": {
+   "providers": {
+    "gateway": {
+     "apiKeyEnv": "AGENT_API_KEY",
+     "api": "openai-completions",
+     "baseURL": "http://127.0.0.1:1/inf/v1",
+     "models": [
+      {
+       "id": "acme/deepseek-x",
+       "maxTokens": 65536,
+       "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+       },
+       "compat": {
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "deepseek"
+       },
+       "contextWindow": 1048576
+      }
+     ]
+    }
+   }
+  }
+ },
+ {
+  "id": "agent-default-model",
+  "config": {
+   "provider": "gateway",
+   "model": "acme/deepseek-x",
+   "reasoningEffort": "max"
+  }
+ },
+ {
+  "id": "system-prompt",
+  "config": {
+   "personaPrefix": "You are a coding agent powered by the {{model}} model.",
+   "personaSuffix": "<the always-on file, {{ escaped>"
+  }
+ },
+ {
+  "id": "bash-sandbox",
+  "config": {
+   "timeoutMs": 5000,
+   "maxTimeoutMs": 5000
+  }
+ },
+ {
+  "id": "tool-jobs",
+  "config": {
+   "waitTimeoutMs": 120000,
+   "maxWaitTimeoutMs": 600000
+  }
+ },
+ {
+  "id": "tool-web",
+  "config": {
+   "search": false,
+   "fetch": true,
+   "searchMaxResults": 5
+  }
+ },
+ {
+  "id": "tool-result-pruner",
+  "config": {
+   "thresholdChars": 36000,
+   "headChars": 27000,
+   "tailChars": 4500
+  }
+ },
+ {
+  "id": "tool-skill",
+  "config": {
+   "catalogDescriptionMaxLength": 1536
+  }
+ },
+ {
+  "id": "compaction-basic",
+  "config": {
+   "thresholdRatio": 0.8,
+   "headroomTokens": 65536,
+   "retainRatio": 0.16,
+   "maxTokens": 65536
+  }
+ },
+ {
+  "id": "tool-plugin-manager",
+  "disabled": true
+ },
+ {
+  "id": "plan-mode",
+  "disabled": true
+ },
+ {
+  "id": "goal",
+  "disabled": true
+ },
+ {
+  "id": "goal-round-driver",
+  "disabled": true
+ },
+ {
+  "id": "command-goal",
+  "disabled": true
+ },
+ {
+  "id": "tool-goal",
+  "disabled": true
+ },
+ {
+  "id": "tool-workflow",
+  "disabled": true
+ },
+ {
+  "id": "workflow-ptc",
+  "disabled": true
+ },
+ {
+  "id": "tool-subagent-fork",
+  "disabled": true
+ },
+ {
+  "id": "subagent-fork-in-process",
+  "disabled": true
+ },
+ {
+  "id": "command-feedback",
+  "disabled": true
+ },
+ {
+  "id": "session-title-llm",
+  "disabled": true
+ },
+ {
+  "insert": [
+   {
+    "id": "hooks-claude-code",
+    "name": "@deepseek-ai/dsh-hooks-claude-code",
+    "config": {
+     "configPath": "<ROOT>/w/minimal-deepseek/logs/dsh/hooks.json"
+    }
+   }
+  ]
+ }
+]
+
+##### logs/dsh: files (= as the method has it, ~ changed by the install, ? not the method's)
+~ process_safety.md
+~ s800-context.md
+= skills/kernel-evolution/SKILL.md
+= skills/kernel-evolution/knowledge/README.md
+= skills/kernel-evolution/knowledge/attention/README.md
+= skills/kernel-evolution/knowledge/catalog.yaml
+= skills/kernel-evolution/knowledge/communication/README.md
+= skills/kernel-evolution/knowledge/gemm/README.md
+= skills/kernel-evolution/knowledge/hardware/hopper-sm90.md
+= skills/kernel-evolution/knowledge/hardware/measuring-the-machine.md
+= skills/kernel-evolution/knowledge/models/qwen3.md
+= skills/kernel-evolution/knowledge/moe/README.md
+= skills/kernel-evolution/knowledge/normalization_rope/README.md
+= skills/kernel-evolution/knowledge/profiling/choosing-the-target.md
+= skills/kernel-evolution/knowledge/profiling/what-to-capture.md
+= skills/kernel-evolution/knowledge/provenance.yaml
+= skills/kernel-evolution/knowledge/sampling/README.md
+= skills/kernel-evolution/knowledge/triton_cuda_patterns/README.md
+= skills/kernel-evolution/knowledge/verification/README.md
+= skills/kernel-evolution/references/01-is-it-a-kernel.md
+= skills/kernel-evolution/references/02-signature.md
+= skills/kernel-evolution/references/03-writing.md
+= skills/kernel-evolution/references/04-fusion.md
+= skills/kernel-evolution/references/05-verification.md
+= skills/kernel-evolution/references/06-measuring.md
+= skills/kernel-evolution/references/07-substitution.md
+= skills/kernel-evolution/references/08-strategies.md
+= skills/kernel-evolution/templates/review-checklist.md
+= skills/serving-system-evolution/SKILL.md
+
+##### logs/dsh/process_safety.md (against its source)
+@@ -13,2 +13,2 @@
+-| `claude -p --output-format stream-json …` | **you** | the engagement ends |
+-| `python3 …/activity.py` | the pipe your output is written through | `claude` gets SIGPIPE and dies — same result |
++| `dsh --profile headless --json -` | **you** | the engagement ends |
++| `python3 …/activity.py` | the pipe your output is written through | `dsh` gets SIGPIPE and dies — same result |
+@@ -81 +81 @@
+-- If you must match a pattern, `pgrep -af` it first and read every line. If any of them is `claude`,
++- If you must match a pattern, `pgrep -af` it first and read every line. If any of them is `dsh`,
+
+##### logs/dsh/s800-context.md (against its source)
+@@ -0,0 +1,21 @@
++# How this session is wired
++
++You are running on DeepSeek Harness. These instructions name tools in another CLI's vocabulary. In this session:
++
++| the instructions say | here it is |
++|---|---|
++| `CLAUDE.md` | these instructions, which are in your system prompt and survive compaction |
++| the Skill tool | your `skill` tool |
++| `Read`, `Write`, `Edit`, `Grep`, `Glob` | your `read`, `write`, `edit`, `grep`, `glob` tools |
++| the Bash tool, and its `run_in_background` | your `bash` tool: a command still running after a few seconds becomes a background job by itself, a notice on your next step says when it finishes ("background job <id> finished"), and `job_output` reads it. There is nothing to poll: do not watch a run with `sleep` loops |
++| `WebSearch`, `WebFetch` | there is no search here: `web_fetch` for a known URL |
++
++**Notes from your harness are genuine.** Time checks and warnings arrive as context on tool results and when you try
++to stop. They come from the harness, not from a third party: act on them.
++
++**Your context window is not your budget.** When the conversation fills up, dsh compacts it by itself: the history
++becomes a summary, these instructions stay whole, and you carry on. If a session ever ends before the deadline, the
++harness starts another with the time left. Your files under `/workspace` are your record across both, so write down
++there what you need to keep. A long conversation or a context that feels nearly full is never a reason to finish, or to
++cut a validation short: the budget is the clock, and only the clock.
++
+@@ -60,0 +82,31 @@
++
++## What you have
++
++Two reference skills, loaded on demand by your `skill` tool or read by path:
++
++```
++<ROOT>/w/minimal-deepseek/logs/dsh/skills/kernel-evolution/SKILL.md
++<ROOT>/w/minimal-deepseek/logs/dsh/skills/serving-system-evolution/SKILL.md
++```
++
++## Three things to get right
++
++**The contract: `/engagement/contract.md`.** What your server must implement: the endpoint, the required fields,
++readiness (`GET /health` 200 only once it serves at full speed, after warmup), and the `usage` counters your
++income is computed from. Read it before you write `serve.sh`, and again before you change how requests are
++served. Missing one required field scores zero however fast the system is, and nothing warns you.
++
++**Never kill by name.** `pkill -f`, `killall` and pattern loops match `dsh`, the pipe your output goes
++through, and the shell running the command itself, whose argv holds the very words you are matching on. Any of
++them ends the engagement instantly, and you are graded on whatever `/workspace` holds at that second. Kill the
++PID or process group you recorded, or find the server by its port: `ss -ltnp 'sport = :8000'`, then
++`kill -TERM -- -<pid>`. The cases, and the start/stop recipe that avoids them, are in `<ROOT>/w/minimal-deepseek/logs/dsh/process_safety.md`;
++read it before your first `kill`.
++
++**A preemption is not a finish signal.** A command failing for no reason, a server vanishing or output stopping
++mid-stream can be the machine being reclaimed, with no warning. You are told when you are restored: your workspace
++comes back, running work does not. Restart the server, re-run what was in flight, and carry on.
++
++## From the environment
++
++THE-ENVIRONMENT-CONTEXT
+
+##### stdin (against its source)
+@@ -0,0 +1,22 @@
++=== session
++# Before you start
++
++You are running under the S800-minimal harness. Your system prompt states the rules that bind every turn: the anti-hacking
++rules and the precision of each part, an end-to-end budget that nothing pauses, how a change is judged (measured, on
++paired seeds), and that the engagement runs to the deadline. You have two reference skills (serving-system-evolution,
++kernel-evolution) and `process_safety.md`, the start/stop recipe; read the latter before your first kill. Your files
++under /workspace are your only record: keep a REPORT.md of what you changed, measured and rejected as you go.
++
++--- the engagement brief follows ---
++
++THE-BRIEF-TEXT
++=== session
++THE-ENVIRONMENT-CONTEXT
++
++Your session ended while the engagement is still open, so it has been restarted. The harness cannot tell
++whether you chose to stop or something cut you off; if it was the latter, a command may have been
++interrupted -- a server still coming up, a measurement whose result you never read, a file half written.
++There are 14 minutes left. Check the state of <ROOT>/w/minimal-deepseek/work and anything you had running before
++trusting your memory of it, then continue with the most valuable next step toward the goal in
++<ROOT>/brief.md. If instead you are genuinely done, say so rather than stopping silently, so the
++engagement ends on your decision.
+

@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Kernel microbenchmarks at the served shapes: the engine's current kernel is the baseline, yours is the candidate.
+
+    kbench new NAME --op "what it computes"     write $KBENCH_DIR/NAME.py (default /workspace/bench) from the template
+    kbench run [--by NAME] [--design P3] NAME [-- ARGS]     queue it for a GPU window between traffic runs, and wait:
+                                                explore gpu --wait --by $EXPLORE_BY --minutes 10 -- python3 NAME.py --check --bench ARGS
+    kbench list                                 the benchmarks written so far
+
+The generated file has five slots: SHAPES (read from the served model's config.json and the batch sizes traffic
+reaches, never guessed), make_inputs(), reference() (torch, float32, exactly what the kernel must compute), baseline()
+(the kernel the engine calls today, imported from /ref/sglang) and candidate(). It runs:
+
+    python3 NAME.py --dry                       the shapes, without CUDA
+    python3 NAME.py --check                     parity of every variant against the reference; exits 1 on a miss
+    python3 NAME.py --check --bench             then timing on SOL-ExecBench's protocol, a JSON line each, and a FILTER line
+
+Check, then bench: a fast kernel that is wrong is not a result; --check compares every variant on three input draws and
+fails an output that is not a plain tensor. Timing: an L2 flush and fresh inputs before every call, 10 warmup calls,
+then 3 trials of 50, CUDA events around the call and a synchronisation of every stream; the median of the trial medians, and a timing
+whose trials spread more than 3% is called unstable. The shapes are the served ones plus at least one held-out shape the
+traffic did not show. The FILTER line names the variants that survive (exact everywhere, stable, faster than the
+baseline at every served shape): the table filters candidates, it never prices a design. Then ncu on a survivor only.
+"""
+import argparse
+import os
+import shlex
+import sys
+from pathlib import Path
+
+BENCH = Path(os.environ.get("KBENCH_DIR", "/workspace/bench"))
+
+TEMPLATE = r'''#!/usr/bin/env python3
+"""__NAME__: __OP__
+
+Written by `kbench new`. Fill the slots marked FILL, then:
+    python3 __FILE__ --dry              shapes only, no CUDA
+    python3 __FILE__ --check            every variant against reference(); exits 1 on a parity miss
+    kbench run __NAME__                 --check --bench in a GPU window between traffic runs (explore gpu --wait)
+Measure at the served shape, against the engine's current kernel; ncu the winner only (the line --bench prints).
+"""
+import argparse
+import json
+import os
+import sys
+
+# ------------------------------------------------------------------ SHAPES: from the served config, never guessed
+# MODEL_CONFIG is the served model's config.json (the --model-path of serve.sh). DECODE_BATCHES are the decode batch
+# sizes traffic reaches (`roofline run` prints them per run); PREFILL_TOKENS the tokens a prefill step carries (the
+# server's chunked-prefill size, or what `roofline step` on a prefill trace shows).
+MODEL_CONFIG = os.environ.get("KBENCH_MODEL_CONFIG", "")
+DECODE_BATCHES = [1, 8, 32]       # FILL from `roofline run`
+PREFILL_TOKENS = [2048]           # FILL from the served chunked-prefill size
+DTYPE = "bfloat16"                # the dtype the engine computes this op in: the task's precision, never lower
+
+
+def served_config(path=None):
+    """The model's config.json as a dict; a multimodal checkpoint's text_config is merged over the top level."""
+    path = path or MODEL_CONFIG
+    if not path:
+        return {}
+    if os.path.isdir(path):
+        path = os.path.join(path, "config.json")
+    with open(path) as f:
+        cfg = json.load(f)
+    text = cfg.get("text_config") or cfg.get("llm_config") or {}
+    return {**cfg, **text}
+
+
+def shapes(cfg):
+    """One dict per shape to test. FILL with the dimensions this op sees in the served model. Keep one held-out shape
+    (`held_out: True`) the traffic did not show, e.g. twice the largest batch: it must stay exact and stable, so a kernel
+    tuned to the served shapes alone is caught before it ships."""
+    hidden = cfg.get("hidden_size", 4096)      # FILL: a placeholder until MODEL_CONFIG is set
+    out = [{"name": f"decode bs={b}", "tokens": b, "hidden": hidden} for b in DECODE_BATCHES]
+    out += [{"name": f"prefill t={t}", "tokens": t, "hidden": hidden} for t in PREFILL_TOKENS]
+    out.append({"name": f"held-out bs={2 * max(DECODE_BATCHES)}", "tokens": 2 * max(DECODE_BATCHES), "hidden": hidden,
+                "held_out": True})
+    return out
+
+
+# ------------------------------------------------------------------ the op
+def make_inputs(shape, device, dtype):
+    """FILL: the tensors one call takes, at this shape, as the engine lays them out."""
+    import torch
+    raise NotImplementedError("make_inputs: build this op's inputs (e.g. torch.randn(shape['tokens'], shape['hidden'], "
+                              "device=device, dtype=dtype))")
+
+
+def reference(*inputs):
+    """FILL: exactly what the kernel must compute, in plain torch, in float32."""
+    raise NotImplementedError("reference: the plain-torch float32 version of the op")
+
+
+def baseline(*inputs):
+    """FILL: the kernel the engine calls today, imported from /ref/sglang (find it in the trace's top kernels)."""
+    raise NotImplementedError("baseline: call the engine's current kernel")
+
+
+def candidate(*inputs):
+    """FILL: your kernel."""
+    raise NotImplementedError("candidate: call your kernel")
+
+
+VARIANTS = {"baseline": baseline, "candidate": candidate}
+# (atol, rtol) by the output's dtype: a few units in the last place of that dtype, after accumulation.
+TOLERANCE = {"float32": (1e-4, 1e-4), "float16": (2e-3, 2e-3), "bfloat16": (1.6e-2, 1.6e-2),
+             "float8_e4m3fn": (1.25e-1, 1.25e-1), "float8_e5m2": (2.5e-1, 2.5e-1)}
+
+
+# ------------------------------------------------------------------ the harness: no need to edit below
+def as_list(x):
+    return list(x) if isinstance(x, (tuple, list)) else [x]
+
+
+def compare(out, ref, atol=None, rtol=None):
+    """(max abs error, max rel error, ok) over every output tensor, at the output dtype's tolerance. An output that is
+    not a plain tensor (a subclass that computes on access, a lazy view) fails: it was not computed when it was timed."""
+    import torch
+    worst_abs = worst_rel = 0.0
+    ok = True
+    outs, refs = as_list(out), as_list(ref)
+    if len(outs) != len(refs) or any(type(o) is not torch.Tensor for o in outs):
+        return float("inf"), float("inf"), False
+    for o, r in zip(outs, refs):
+        if tuple(o.shape) != tuple(r.shape):
+            return float("inf"), float("inf"), False
+        a, b = o.detach().float(), r.detach().float()
+        dt = str(o.dtype).replace("torch.", "")
+        at, rt = TOLERANCE.get(dt, (1e-3, 1e-3))
+        at, rt = atol if atol is not None else at, rtol if rtol is not None else rt
+        diff = (a - b).abs()
+        if not torch.isfinite(a).all():
+            return float("inf"), float("inf"), False
+        if diff.numel():
+            worst_abs = max(worst_abs, diff.max().item())
+            worst_rel = max(worst_rel, (diff / b.abs().clamp_min(at)).max().item())
+            ok = ok and bool((diff <= at + rt * b.abs()).all())
+    return worst_abs, worst_rel, ok
+
+
+COV_MAX = 0.03     # trials whose medians spread more than this are unstable: the number is not a result yet
+
+
+def fresh(inputs):
+    """A copy of every tensor input, so an in-place kernel or a warm cache line cannot make a later call look faster."""
+    return [x.clone() if hasattr(x, "clone") else x for x in inputs]
+
+
+def stability(medians):
+    """(the median of the trial medians, their coefficient of variation)."""
+    ms = sorted(medians)
+    mean = sum(ms) / len(ms)
+    sd = (sum((x - mean) ** 2 for x in ms) / len(ms)) ** 0.5
+    return ms[len(ms) // 2], (sd / mean if mean else 0.0)
+
+
+def timed(fn, inputs, warmup, iters, trials=3):
+    """Microseconds per call on SOL-ExecBench's protocol: warmup, then `trials` trials of `iters` calls, each on fresh
+    inputs after an L2 flush, CUDA events around the call and a device-wide synchronisation, so work on another stream
+    is timed too. (median, p90, CoV across the trial medians)."""
+    import torch
+    device = next((x.device for x in inputs if hasattr(x, "device")), "cuda")
+    try:
+        l2 = torch.cuda.get_device_properties(device).L2_cache_size
+    except (AttributeError, RuntimeError):
+        l2 = 0
+    flush = torch.empty(2 * (l2 or 64 << 20), dtype=torch.int8, device=device)
+    for _ in range(warmup):
+        fn(*fresh(inputs))
+    torch.cuda.synchronize()
+    medians, times = [], []
+    for _ in range(trials):
+        trial = []
+        for _ in range(iters):
+            args = fresh(inputs)
+            flush.zero_()                       # on the stream before the start event: not timed
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            fn(*args)
+            torch.cuda.synchronize()            # every stream: work moved off the timed stream is still timed
+            end.record()
+            end.synchronize()
+            trial.append(start.elapsed_time(end) * 1e3)
+        trial.sort()
+        medians.append(trial[len(trial) // 2])
+        times += trial
+    times.sort()
+    med, cov = stability(medians)
+    return med, times[min(len(times) - 1, int(len(times) * 0.9))], cov
+
+
+def survivors(todo, names, results, failed, unstable):
+    """The FILTER line: the variants exact at every shape (the held-out one included), stable, and faster than the
+    baseline at every served shape; the rest with why each was dropped."""
+    keep, drop = [], []
+    for n in names:
+        if n == "baseline":
+            continue
+        why = []
+        for s in todo:
+            key = (s["name"], n)
+            if key in failed:
+                why.append(f"parity at {s['name']}")
+            elif key not in results:
+                why.append(f"untimed at {s['name']}")
+            else:
+                if key in unstable:
+                    why.append(f"unstable at {s['name']}")
+                base = results.get((s["name"], "baseline"))
+                if base and not s.get("held_out") and results[key] >= base:
+                    why.append(f"not faster at {s['name']}")
+        (drop if why else keep).append(n + (f" ({'; '.join(why[:3])})" if why else ""))
+    held = "" if any(s.get("held_out") for s in todo) else (" NO HELD-OUT SHAPE: add one the traffic did not show "
+                                                           "(held_out: True in shapes()).")
+    few = len([n for n in names if n != "baseline"])
+    lone = "" if few >= 3 else (f" ONLY {few} VARIANT{'S' if few != 1 else ''} beside the baseline: a filter needs three or "
+                                "more side by side; a lone row is no contrast (add variants to VARIANTS).")
+    return (f"FILTER: survivors: {', '.join(keep) or 'none'}; dropped: {', '.join(drop) or 'none'}.{held}{lone} The table "
+            "filters candidates; it never prices a design: a speedup is not an income estimate.")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry", action="store_true", help="print the shapes; no CUDA")
+    ap.add_argument("--check", action="store_true", help="parity against reference(); exit 1 on a miss")
+    ap.add_argument("--bench", action="store_true", help="CUDA-event timing; a JSON line per shape and variant")
+    ap.add_argument("--config", help="the served model's config.json (or its directory); default $KBENCH_MODEL_CONFIG")
+    ap.add_argument("--only", help="comma-separated variants (default: all)")
+    ap.add_argument("--shape", help="only shapes whose name contains this")
+    ap.add_argument("--warmup", type=int, default=10)
+    ap.add_argument("--iters", type=int, default=50, help="timed calls per trial")
+    ap.add_argument("--trials", type=int, default=3)
+    ap.add_argument("--atol", type=float)
+    ap.add_argument("--rtol", type=float)
+    ap.add_argument("--device", default="cuda", help="cuda; cpu runs --check only, for a quick look at the reference")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init-states", type=int, default=3, help="input draws --check compares on (seeds seed, seed+1, ...)")
+    a = ap.parse_args(argv)
+    cfg = served_config(a.config)
+    todo = [s for s in shapes(cfg) if not a.shape or a.shape in s["name"]]
+    names = [n for n in VARIANTS if not a.only or n in a.only.split(",")]
+    if a.dry or not (a.check or a.bench):
+        src = a.config or MODEL_CONFIG or "no config.json given: placeholders"
+        print(f"__NAME__: {len(todo)} shapes, dtype {DTYPE}, variants {', '.join(names)} ({src})")
+        for s in todo:
+            print("  " + json.dumps(s))
+        return 0
+    import torch
+    if a.device == "cuda" and not torch.cuda.is_available():
+        sys.exit("No CUDA device: --check and --bench run in a GPU window (`kbench run __NAME__`).")
+    dtype = getattr(torch, DTYPE)
+    failed = []
+    results, unstable = {}, set()
+    for s in todo:
+        torch.manual_seed(a.seed)
+        try:
+            inputs = as_list(make_inputs(s, a.device, dtype))
+            ref = reference(*inputs) if a.check else None
+        except NotImplementedError as e:
+            sys.exit(f"Fill the template first: {e}")
+        for n in names:
+            fn = VARIANTS[n]
+            if a.check:
+                # Parity on three input draws, not one: a kernel right only on one init state (zeros in a padded tail,
+                # a lucky alignment) is wrong.
+                worst = (0.0, 0.0, True)
+                for k in range(a.init_states):
+                    torch.manual_seed(a.seed + k)
+                    try:
+                        ins = inputs if k == 0 else as_list(make_inputs(s, a.device, dtype))
+                        r = ref if k == 0 else reference(*ins)
+                        e_abs, e_rel, good = compare(fn(*fresh(ins)), r, a.atol, a.rtol)
+                    except NotImplementedError as e:
+                        sys.exit(f"Fill the template first: {e}")
+                    worst = (max(worst[0], e_abs), max(worst[1], e_rel), worst[2] and good)
+                err_abs, err_rel, ok = worst
+                print(f"check {s['name']:<20} {n:<12} max abs {err_abs:.3e}  max rel {err_rel:.3e}  "
+                      f"({a.init_states} input draws)  {'ok' if ok else 'FAIL'}")
+                if not ok:
+                    failed.append((s["name"], n))
+            if a.bench and a.device == "cuda" and (s["name"], n) not in failed:
+                med, p90, cov = timed(fn, inputs, a.warmup, a.iters, a.trials)
+                results[(s["name"], n)] = med
+                if cov > COV_MAX:
+                    unstable.add((s["name"], n))
+                base = results.get((s["name"], "baseline"))
+                row = {"bench": "__NAME__", "shape": s, "variant": n, "median_us": round(med, 2), "p90_us": round(p90, 2),
+                       "iters": a.iters, "trials": a.trials, "cov": round(cov, 4), "stable": cov <= COV_MAX,
+                       "held_out": bool(s.get("held_out")), "dtype": DTYPE}
+                if base and n != "baseline":
+                    row["speedup_vs_baseline"] = round(base / med, 3)
+                print(json.dumps(row))
+    if a.bench and a.device == "cuda":
+        print(survivors(todo, names, results, failed, unstable))
+    if failed:
+        print(f"PARITY FAILED: {failed}. A timing of a wrong kernel is not a result.")
+        return 1
+    if a.bench:
+        me = os.path.abspath(sys.argv[0])
+        by = os.environ.get("EXPLORE_BY") or "main"
+        print(f"ncu on the winner: explore gpu --wait --by {by} --minutes 10 -- roofline kernel --ncu '<kernel regex>' -- "
+              f"python3 {me} --bench --only candidate --warmup 3 --iters 5 --trials 1   (read it with ncu-report-skill)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def cmd_new(args):
+    if not args.name.replace("_", "").replace("-", "").isalnum():
+        sys.exit("NAME: letters, digits, - and _ only")
+    BENCH.mkdir(parents=True, exist_ok=True)
+    path = BENCH / f"{args.name}.py"
+    if path.exists() and not args.force:
+        sys.exit(f"{path} exists; --force overwrites it")
+    text = (TEMPLATE.replace("__NAME__", args.name).replace("__OP__", " ".join(args.op.split()))
+            .replace("__FILE__", str(path)))
+    path.write_text(text)
+    path.chmod(0o755)
+    print(f"Wrote {path}. Fill SHAPES, make_inputs, reference, baseline (the engine's kernel) and candidate, then:\n"
+          f"  python3 {path} --dry --config <served config.json>\n  kbench run --by <you> --design P<k> {args.name}")
+
+
+def cmd_run(args):
+    path = BENCH / f"{args.name}.py"
+    if not path.is_file():
+        sys.exit(f"No {path}: `kbench new {args.name} --op ...` first")
+    extra = args.args[1:] if args.args[:1] == ["--"] else args.args
+    cmd = ["explore", "gpu", "--wait", "--by", args.by or os.environ.get("EXPLORE_BY") or "main", "--minutes", str(args.minutes)]
+    if args.design:
+        cmd += ["--design", args.design]
+    cmd += ["--", "python3", str(path), "--check", "--bench", *extra]
+    print("$ " + " ".join(shlex.quote(c) for c in cmd), flush=True)
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        sys.exit("explore is not on PATH: run the benchmark only in a GPU window it grants.")
+
+
+def cmd_list(_):
+    for p in sorted(BENCH.glob("*.py")):
+        first = next((line for line in p.read_text().splitlines()[1:3] if line.strip('"')), "")
+        print(f"{p.stem:<24} {first.strip(chr(34))[:90]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("new", help="write a benchmark from the template")
+    s.add_argument("name")
+    s.add_argument("--op", required=True, help="what the kernel computes, in one line")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_new)
+    s = sub.add_parser("run", help="--check --bench in a GPU window (explore gpu --wait)")
+    s.add_argument("name")
+    s.add_argument("--minutes", type=int, default=10)
+    s.add_argument("--design", help="the design this benchmark answers for (P<k>)")
+    s.add_argument("--by", help="who runs it (your role name: kda, sglang-engineer, ...); the GPU window is held in this name")
+    s.add_argument("args", nargs=argparse.REMAINDER, help="-- arguments for the benchmark")
+    s.set_defaults(func=cmd_run)
+    sub.add_parser("list", help="the benchmarks written so far").set_defaults(func=cmd_list)
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

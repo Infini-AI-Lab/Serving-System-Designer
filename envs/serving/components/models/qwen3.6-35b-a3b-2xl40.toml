@@ -1,0 +1,14 @@
+name = "Qwen3.6-35B-A3B"
+hf_repo = "Qwen/Qwen3.6-35B-A3B"
+revision = "995ad96eacd98c81ed38be0c5b274b04031597b0"     # 71.9 GB BF16, not gated
+path = "/models/Qwen3.6-35B-A3B"
+# A hybrid MoE (Qwen3_5MoeForConditionalGeneration: 40 layers, full attention every 4th, the rest linear attention;
+# 256 experts, 8 active, ~3B active parameters) with one MTP layer, which NEXTN drafts from: no separate draft model.
+
+# The model card's SGLang command (Qwen/Qwen3.6-35B-A3B README, "Multi-Token Prediction" and "Tool Use"), on one GPU:
+# --tp-size 8 -> 1 (the card sizes for 8 GPUs; this box is one H200 NVL, and the 71.9 GB of weights fit with ~45 GB
+# left for the KV cache and the mamba state), --port fixed by the contract. --enable-cache-report is added because
+# the traffic scores cached input separately and the metric comes from usage.cached_tokens.
+reference_args = """--tp-size 2 --enable-cache-report --mem-fraction-static 0.90 --max-running-requests 2 --mamba-full-memory-ratio 1 --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 4096 --max-prefill-tokens 8192 --disable-prefill-cuda-graph --context-length 262144 \
+--reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4"""

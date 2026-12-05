@@ -1,0 +1,14 @@
+{
+ "checked": "v0.5.22",
+ "not_in_checked": [
+  "--enable-dbo",
+  "--enable-expert-parallel",
+  "--enable-mamba-shared-prefix-checkpoint",
+  "--enable-nvidia-megakernel",
+  "--long-prefill-token-threshold",
+  "--mamba-scheduler-strategy",
+  "--prefix-match-unit",
+  "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",
+  "SGLANG_NVIDIA_MEGAKERNEL_SLOTS"
+ ]
+}

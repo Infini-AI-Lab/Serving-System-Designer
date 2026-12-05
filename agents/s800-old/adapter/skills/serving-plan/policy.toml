@@ -1,0 +1,16 @@
+# The harness's policy: what S800 itself decides while the agent works, and the agent does not (`explore policy` shows
+# it; the hook, `sweep` and the builder line read it). The self-improving process moves one knob a step, inside its
+# range, after playing the rest of the engagement forward under the move on the record's rates and this engagement's
+# own results; every move is a version of this file. The design manager clamps every value to its range whatever
+# this file says. S800 ships with race = false, build = 0, rework = false, attempts = 1, wait = 1, design = false.
+#
+# name = value              # what it decides                                                          [range]
+race = false                # every traffic window is raced against the best run on its seed, and one  [false, true]
+                            # that is clearly behind part-way is stopped (as `sweep --race` does)
+build = 0                   # the builders the self-improving process keeps working on the build line  [0, 3]
+rework = false              # ... take a design that lost with a paying part before a new design       [false, true]
+attempts = 1                # how many times such a design is taken up again                           [1, 3]
+wait = 1                    # long foreground waits the hook moves to the background while the build   [0, 2]
+                            # line has room: 0 none, 1 the first of each traffic run, 2 every one
+design = false              # with nothing left to build or to take up again, the process asks the     [false, true]
+                            # designer for candidates and adds its first two as designs

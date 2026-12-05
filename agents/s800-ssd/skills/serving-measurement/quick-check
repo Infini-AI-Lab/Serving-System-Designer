@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""quick-check: decide a request-local design in minutes on paired single requests, not on a 20-minute traffic window,
+and take its reward: income per GPU-hour on the task's own AgentX requests, one at a time.
+
+    quick-check save --as M12        on the parent's server: time the probes one request at a time and save them
+                                     (quick/M12.json), with the parity probes' outputs (parity-check --save M12)
+    quick-check P7                   on the candidate's server: the same probes, timed; the parity probes against the
+                                     parent's; the paired ratio; filed with `explore verify P7 --result ...`
+    quick-check P7 --against M12 --implementation PATCH --dry-run      the command it would file, filed by nobody
+
+The design's single check is registered first (`explore verify P7 --route single --parent M12 --metric 'income per
+GPU-hour (single requests)' --target '>=3' --why ...`): its parent names the saved run (--against defaults to it), and
+its metric picks what is compared: the reward (a metric naming income or reward), prefill time (one naming prefill,
+TTFT or the first token), else decode time a token.
+
+What is sent (--source, default `traffic` when the task's traffic replayer is found under /traffic): the task's own
+AgentX requests, from its replayer (scripts/quick_traffic.py): the first trajectories of the seeded queue a traffic
+window replays, each warmed by its primer, then its next main-stream requests, one request at a time, output capped so
+the check stays quick, the prefix cache flushed before each pass. Each request is priced at reference.json's prices,
+so the check gives the reward itself: income per GPU-hour served one request at a time, the parent's and the
+candidate's on the same requests, with the per-request ratio and its interval. With no replayer (`probes`):
+parity-check's prompts, timed for prefill and decode. Cache and scheduler designs need traffic, and `explore
+verify` refuses an implementation that touches the scheduler or the shared KV allocation.
+
+With `probes`, what is timed: parity-check's probes (code, arithmetic, chat, recall over two long contexts), one request at a time,
+greedy with the end token ignored, REPEAT times after one warm-up, the prefix cache flushed before each request so no
+repeat is served from it. Paired by probe: each side's median over its repeats, the ratio candidate/parent per probe,
+the median ratio over probes with a bootstrap interval over probes. The parent's median over probes and that times the
+ratio are filed as --baseline and --candidate (as rates a second when the registered metric is higher-is-better).
+
+Under load (`--route load`, for scheduler and cache designs whose behavior depends on concurrent request load rather
+than single-request latency):
+
+    quick-check save --as M12 --load   on the parent's server: the task's AgentX traffic, replayed by its own replay.py at
+                                       M12's seed and load for a LOAD_WINDOW_S window (quick/M12-load.json)
+    quick-check P7                     on the candidate's server, when P7's check is registered `--route load`: the same
+                                       window, the parity probes, the paired income, filed with `explore verify`
+
+It is the traffic window's own replay, shortened: the same seeded sessions, primers, gaps, SLO and prices, at the
+parent's concurrency, so what batching, admission, prefill/decode interleave and cache contention change is in it.
+It is not filed as a traffic run (the planner's gate is the traffic tool's; this is a check, as the single requests
+are), and one paired window is noisier than a full one: register a target above that noise.
+
+What the single requests do not show: the change under load. A design that passes is kept provisionally; the stack is
+validated on full traffic (serving-measurement). Refused while the GPU is reserved for a traffic run or the server serves another
+client (parity-check's rules). Exit 0 filed (or printed with --dry-run), 1 the parity probes DIFFER, 2 refused.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORKDIR = Path(os.environ.get("TASK_WORKDIR", "/workspace"))
+OUT = WORKDIR / "quick"
+MEMORY = WORKDIR / "explore" / "memory.json"
+ENGINE = Path(os.environ.get("TASK_ENGINE") or "/ref/sglang")
+REPEAT, DECODE, LONG = 3, 64, 24
+TRAJECTORIES, PER_TRAJECTORY, MAX_OUT, PASSES = 6, 3, 256, 2       # the traffic source: requests and passes
+LOAD_WINDOW_S = 240        # the window of a check under load: explore's screen (SCREEN_MAX_S), its replay's drain after it
+
+
+def parity_module():
+    loader = importlib.machinery.SourceFileLoader("parity_check", str(HERE / "parity-check"))
+    spec = importlib.util.spec_from_loader("parity_check", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+pc = parity_module()
+
+
+def timed(base, prompt, tokens, timeout):
+    body = {"text": prompt, "sampling_params": {"temperature": 0, "max_new_tokens": tokens, "ignore_eos": True}}
+    t0 = time.perf_counter()
+    pc.http(base, "/generate", body, timeout)
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def flush(base):
+    try:
+        pc.http(base, "/flush_cache", {}, 30)
+    except Exception:  # noqa: BLE001  a server without it is timed as it is
+        pass
+
+
+def measure(base, repeat, decode, timeout):
+    """Per probe and repeat: prefill ms (a one-token request) and decode ms a token, after one warm-up of each."""
+    samples = []
+    for i, prompt in enumerate(pc.all_probes(LONG)):
+        flush(base)
+        timed(base, prompt, 1, timeout)
+        timed(base, prompt, decode, timeout)
+        for r in range(repeat):
+            flush(base)
+            first = timed(base, prompt, 1, timeout)
+            flush(base)
+            whole = timed(base, prompt, decode, timeout)
+            samples.append({"probe": i, "repeat": r, "prefill_ms": round(first, 3), "decode_ms_per_token": round(max(0.0, whole - first) / (decode - 1), 4)})
+    return samples
+
+
+def medians(samples, field):
+    return keyed(samples, field)
+
+
+def paired(parent, candidate, field, rng):
+    """(median ratio candidate/parent over requests or probes, its 95% bootstrap interval over them, the parent's median)."""
+    a, b = medians(parent, field), medians(candidate, field)
+    keys = sorted((k for k in a if k in b and a[k] > 0), key=str)
+    if not keys:
+        raise ValueError("no probe was timed on both sides")
+    ratios = [b[k] / a[k] for k in keys]
+    boots = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(2000))
+    return statistics.median(ratios), (boots[50], boots[-51]), statistics.median(a[k] for k in keys)
+
+
+def digest(decode, repeat, source="probes", traffic=""):
+    if source == "traffic":
+        return hashlib.sha256(json.dumps([Path(traffic).name, TRAJECTORIES, PER_TRAJECTORY, MAX_OUT, PASSES]).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps([pc.all_probes(LONG), decode, repeat]).encode()).hexdigest()[:12]
+
+
+def traffic_dir():
+    """The task's traffic replayer: QUICK_TRAFFIC_DIR, else the first /traffic/<name>/ that holds a replay.py."""
+    given = os.environ.get("QUICK_TRAFFIC_DIR")
+    if given:
+        return Path(given) if (Path(given) / "replay.py").is_file() else None
+    return next((d for d in sorted(Path("/traffic").glob("*")) if (d / "replay.py").is_file()), None)
+
+
+def traffic_python(d):
+    """The traffic's own Python (its venv has the tokenizer), as run.sh picks it."""
+    for py in (os.environ.get("SERVING_ENV_PYTHON"), f"/opt/serving-env/venvs/{Path(d).name}/bin/python"):
+        if py and os.access(py, os.X_OK):
+            return py
+    return sys.executable
+
+
+def model_path():
+    """MODEL_PATH from the environment, else from the brief's traffic command (sweep reads it the same way)."""
+    if os.environ.get("MODEL_PATH"):
+        return os.environ["MODEL_PATH"]
+    try:
+        loader = importlib.machinery.SourceFileLoader("sweep_tool", str(HERE / "sweep"))
+        spec = importlib.util.spec_from_loader("sweep_tool", loader)
+        sweep = importlib.util.module_from_spec(spec)
+        loader.exec_module(sweep)
+        return (sweep.traffic_env()[1] or {}).get("MODEL_PATH") or ""
+    except Exception:  # noqa: BLE001  the helper says what it lacks
+        return ""
+
+
+def measure_traffic(base, d, timeout):
+    out = OUT / f".samples-{os.getpid()}.json"
+    env = {**os.environ}
+    mp = model_path()
+    if mp:
+        env["MODEL_PATH"] = mp
+    done = subprocess.run([traffic_python(d), str(HERE / "scripts" / "quick_traffic.py"), "--url", base, "--traffic", str(d), "--out", str(out),
+                           "--trajectories", str(TRAJECTORIES), "--per-trajectory", str(PER_TRAJECTORY), "--max-out", str(MAX_OUT),
+                           "--repeat", str(PASSES), "--timeout", str(timeout)], capture_output=True, text=True, env=env)
+    if done.returncode != 0:
+        raise RuntimeError(f"the traffic's requests could not be sent: {(done.stderr or done.stdout).strip()[-400:]}")
+    samples = json.loads(out.read_text())
+    out.unlink(missing_ok=True)
+    return samples
+
+
+def sweep_module():
+    loader = importlib.machinery.SourceFileLoader("sweep_tool", str(HERE / "sweep"))
+    spec = importlib.util.spec_from_loader("sweep_tool", loader)
+    sweep = importlib.util.module_from_spec(spec)
+    loader.exec_module(sweep)
+    return sweep
+
+
+def parent_run(memory, name):
+    """(seed, load) of a filed run, or (None, None)."""
+    m = next((x for x in (memory.get("measurements") or []) if x.get("id") == name), None)
+    return (m.get("seed"), m.get("load")) if m else (None, None)
+
+
+def measure_load(base, d, seed, load, out_dir, window=LOAD_WINDOW_S):
+    """The task's traffic window, shortened, against the server on `base`: its replay.py at this seed and load. Returns
+    the replay's metrics (income_per_gpu_hour among them)."""
+    env = {**os.environ}
+    try:
+        env.update(sweep_module().traffic_env()[1] or {})
+    except Exception:  # noqa: BLE001  the replay says what it lacks
+        pass
+    out_dir = Path(out_dir)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+    env.update(SERVE_URL=base, RESULT_DIR=str(out_dir), CONCURRENCY=str(load), DURATION_S=str(int(window)))
+    if seed is not None:
+        env["TRAFFIC_SEED"] = str(seed)
+    mp = model_path()
+    if mp:
+        env["MODEL_PATH"] = mp
+    done = subprocess.run([traffic_python(d), str(Path(d) / "replay.py")], capture_output=True, text=True, env=env)
+    try:
+        result = json.loads((out_dir / "result.json").read_text())
+    except (OSError, ValueError):
+        raise RuntimeError(f"the traffic window did not finish: {(done.stderr or done.stdout).strip()[-400:]}")
+    metrics = result.get("metrics") or {}
+    if not isinstance(metrics.get("income_per_gpu_hour"), (int, float)):
+        raise RuntimeError("the traffic window gave no income")
+    return {k: metrics.get(k) for k in ("income_per_gpu_hour", "slo_met", "ttft_p90_s", "stream_tps_p10", "requests_completed",
+                                        "requests_failed", "cached_tokens_reported", "input_tokens", "output_tokens") if k in metrics}
+
+
+def gpu_count():
+    """Return the GPU count used to normalize income (matching the traffic runner): GPU_COUNT from the environment,
+    else from the brief's traffic command, else from `nvidia-smi -L`, defaulting to 1."""
+    with_env = os.environ.get("GPU_COUNT")
+    if not with_env:
+        try:
+            with_env = sweep_module().traffic_env()[1].get("GPU_COUNT")
+        except Exception:  # noqa: BLE001  the brief is optional
+            with_env = None
+    if not with_env and Path("/ref").is_dir() and not os.environ.get("SE_SCRATCH"):
+        try:
+            out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=20).stdout
+            with_env = str(sum(1 for line in out.splitlines() if line.startswith("GPU "))) or None
+        except (OSError, subprocess.TimeoutExpired):
+            with_env = None
+    try:
+        return max(1, int(with_env or 1))
+    except ValueError:
+        return 1
+
+
+def reward(samples, gpus=None):
+    """Income per GPU-hour served one request at a time: revenue over the time the requests took, over gpu_count() GPUs."""
+    busy = sum(float(x["e2e_ms"]) for x in samples) / 1000.0
+    gpus = gpus or gpu_count()
+    return sum(float(x["revenue_usd"]) for x in samples) / busy * 3600.0 / gpus if busy > 0 else 0.0
+
+
+def keyed(samples, field):
+    by = {}
+    for x in samples:
+        value = float(x["revenue_usd"]) / (float(x["e2e_ms"]) / 1000.0) if field == "reward" else float(x[field])
+        by.setdefault(x.get("key", x.get("probe")), []).append(value)
+    return {k: statistics.median(v) for k, v in by.items()}
+
+
+def ready(a, base):
+    if not pc.listening(a.host, a.port):
+        return f"no server on {base}"
+    lease = pc.gpu_lease()
+    if lease:
+        return f"the GPU is reserved ({lease.get('by') or 'a traffic run'}); run it between runs"
+    n = pc.busy(base)
+    if n and not a.force:
+        return f"the server reports {n:g} requests of another client"
+    return ""
+
+
+def explore_tool():
+    return os.environ.get("S800_EXPLORE") or shutil.which("explore") or str(HERE.parent / "serving-plan" / "explore")
+
+
+def implementation_of(pid, memory, given):
+    """The candidate's change: --implementation, else the patch a builder delivered for it, else the engine's working
+    tree against its HEAD (new files included), written to quick/<design>.patch."""
+    if given:
+        return given
+    patch = ((memory.get("builders") or {}).get(pid) or {}).get("patch")
+    if patch and Path(patch).is_file():
+        return patch
+    if (ENGINE / ".git").exists():
+        subprocess.run(["git", "-C", str(ENGINE), "add", "--intent-to-add", "-A"], capture_output=True, timeout=120)
+        diff = subprocess.run(["git", "-C", str(ENGINE), "diff", "HEAD"], capture_output=True, text=True, errors="replace", timeout=300).stdout
+        if diff.strip():
+            path = OUT / f"{pid}.patch"
+            path.write_text(diff)
+            return str(path)
+    return ""
+
+
+SHORT_LOW, SHORT_HIGH = 0.8, 1.25   # the share of its own full window a short one may read and still stand for the traffic
+
+
+def full_window(memory, name):
+    """The filed run's own full window: {income, slo_met, window_s}, or None when it is not a full run that passed its gate."""
+    m = next((x for x in (memory.get("measurements") or []) if x.get("id") == name), None)
+    if not m or m.get("screen") or m.get("gate") != 1 or not m.get("income") or float(m.get("window_s") or 0) < 600:
+        return None
+    return {"income": float(m["income"]), "slo_met": m.get("slo_met"), "window_s": m.get("window_s")}
+
+
+def unrepresentative(short, full):
+    """Return a reason when a short load window is unrepresentative of its parent's full-window traffic, or "".
+    On long multi-turn sessions a short window can be dominated by cold-start prefills and diverge sharply in both
+    TTFT and income rate from the steady-state full window."""
+    if not full or not short.get("income_per_gpu_hour"):
+        return ""
+    ratio = float(short["income_per_gpu_hour"]) / full["income"]
+    if not SHORT_LOW <= ratio <= SHORT_HIGH:
+        return f"${short['income_per_gpu_hour']:.2f}/GPU-h against its full window's ${full['income']:.2f} ({ratio:.2f}x)"
+    if full.get("slo_met") is True and short.get("slo_met") is False:
+        return f"the SLO missed (TTFT p90 {short.get('ttft_p90_s')} s) where its full window met it"
+    return ""
+
+
+def cmd_save_load(a, base):
+    """The parent's window under load, saved once per parent (quick/<M>-load.json)."""
+    try:
+        memory = json.loads(MEMORY.read_text())
+    except (OSError, ValueError):
+        memory = {}
+    seed, load = parent_run(memory, a.as_)
+    if load is None:
+        print(f"quick-check: refused: {a.as_} is not a filed run: the parent's seed and load are its", file=sys.stderr)
+        return 2
+    d = traffic_dir()
+    if not d:
+        print("quick-check: refused: no traffic replayer under /traffic (QUICK_TRAFFIC_DIR names one)", file=sys.stderr)
+        return 2
+    try:
+        metrics = measure_load(base, d, seed, load, OUT / f"{a.as_}-load")
+    except RuntimeError as e:
+        print(f"quick-check: {e}", file=sys.stderr)
+        return 2
+    record = {"name": a.as_, "engine": pc.engine_label(), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": "load",
+              "traffic": str(d), "seed": seed, "load": load, "window_s": LOAD_WINDOW_S, "metrics": metrics}
+    off = unrepresentative(metrics, full_window(memory, a.as_))
+    if off:
+        record["unrepresentative"] = off
+    (OUT / f"{a.as_}-load.json").write_text(json.dumps(record) + "\n")
+    if off:
+        print(f"quick-check: the {LOAD_WINDOW_S} s window does not stand for this traffic: {a.as_}'s reads {off}, on the same seed ({seed}) "
+              f"and load ({load}). A short window measures the cold start here, so no check under load runs on it: pair the design on "
+              f"a full window instead, `explore verify P<k> --route traffic --parent {a.as_} ...`, then the candidate's full window at "
+              f"seed {seed}, c={load}.", file=sys.stderr)
+        return 2
+    done = subprocess.run([sys.executable, str(HERE / "parity-check"), "--save", a.as_, "--port", str(a.port), "--host", a.host]
+                          + (["--force"] if a.force else []), capture_output=True, text=True)
+    if done.returncode not in (0, 1):
+        print(f"quick-check: the window is saved, the parity probes failed: {(done.stderr or done.stdout).strip()[-300:]}", file=sys.stderr)
+        return 2
+    print(f"saved {OUT / (a.as_ + '-load.json')}: {a.as_}'s traffic at seed {seed}, load {load}, {LOAD_WINDOW_S} s: "
+          f"${metrics['income_per_gpu_hour']:.2f}/GPU-h; the parent for `quick-check P<k>` when P<k>'s check is `--route load`.")
+    return 0
+
+
+def cmd_check_load(a, base, memory, spec):
+    """The candidate's window under load against the saved parent's, the parity probes, the paired income, filed."""
+    against = a.against or spec.get("parent")
+    try:
+        parent = json.loads((OUT / f"{against}-load.json").read_text())
+    except (OSError, ValueError):
+        print(f"quick-check: refused: no saved parent quick/{against}-load.json: run `quick-check save --as {against} --load` on the "
+              "parent's server", file=sys.stderr)
+        return 2
+    if parent.get("unrepresentative"):
+        print(f"quick-check: refused: {against}'s short window does not stand for this traffic ({parent['unrepresentative']}): pair the "
+              f"design on a full window, `explore verify {a.design} --route traffic --parent {against} ...`, then its full window at "
+              f"seed {parent.get('seed')}, c={parent.get('load')}.", file=sys.stderr)
+        return 2
+    why = ready(a, base)
+    if why:
+        print(f"quick-check: refused: {why}", file=sys.stderr)
+        return 2
+    try:
+        metrics = measure_load(base, Path(parent["traffic"]), parent.get("seed"), parent["load"], OUT / f"{a.design}-load",
+                               parent.get("window_s") or LOAD_WINDOW_S)
+    except RuntimeError as e:
+        print(f"quick-check: {e}", file=sys.stderr)
+        return 2
+    parity = subprocess.run([sys.executable, str(HERE / "parity-check"), "--against", against, "--save", f"{a.design}-quick", "--json",
+                             "--port", str(a.port), "--host", a.host] + (["--force"] if a.force else []), capture_output=True, text=True)
+    parity_log = OUT / f"{a.design}-parity.json"
+    parity_log.write_text(parity.stdout or "{}")
+    try:
+        verdict = json.loads(parity.stdout or "{}").get("verdict")
+    except ValueError:
+        verdict = None
+    baseline, candidate = float(parent["metrics"]["income_per_gpu_hour"]), float(metrics["income_per_gpu_hour"])
+    result = OUT / f"{a.design}-load.json"
+    result.write_text(json.dumps({"design": a.design, "against": against, "measure": "income under load", "source": "load",
+                                  "seed": parent.get("seed"), "load": parent["load"], "window_s": parent.get("window_s") or LOAD_WINDOW_S,
+                                  "baseline": baseline, "candidate": candidate, "ratio": round(candidate / baseline, 4) if baseline else None,
+                                  "parent_metrics": parent["metrics"], "candidate_metrics": metrics, "units": "$/GPU-h",
+                                  "parity": verdict, "engine": pc.engine_label()}) + "\n")
+    print(f"{a.design}: ${baseline:.2f} -> ${candidate:.2f}/GPU-h ({candidate / baseline - 1:+.1%}) against {against} on the task's traffic at "
+          f"seed {parent.get('seed')}, load {parent['load']}, {parent.get('window_s') or LOAD_WINDOW_S} s each (one paired window: noisier than "
+          f"a full one); SLO {metrics.get('slo_met')}; parity {verdict or 'failed'}.")
+    if verdict not in ("exact", "near-tie"):
+        print("quick-check: the parity probes do not pass: the engine computes something else, and nothing is filed. "
+              + (parity.stderr or "").strip()[-300:], file=sys.stderr)
+        return 1
+    impl = implementation_of(a.design, memory, a.implementation)
+    if not impl:
+        print("quick-check: refused: no implementation to file (no delivered patch, no change in the engine's tree): pass --implementation", file=sys.stderr)
+        return 2
+    cmd = [explore_tool(), "verify", a.design, "--result", str(result), "--parity", str(parity_log), "--implementation", impl,
+           "--baseline", f"{baseline:.6g}", "--candidate", f"{candidate:.6g}", "--profile-log", str(result)]
+    if a.dry_run:
+        print(" ".join(cmd))
+        return 0
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    print((done.stdout + done.stderr).strip())
+    return 0 if done.returncode == 0 else 2
+
+
+def cmd_save(a, base):
+    why = ready(a, base)
+    if why:
+        print(f"quick-check: refused: {why}", file=sys.stderr)
+        return 2
+    if a.load:
+        return cmd_save_load(a, base)
+    OUT.mkdir(parents=True, exist_ok=True)
+    d = traffic_dir() if a.source in ("auto", "traffic") else None
+    if a.source == "traffic" and not d:
+        print("quick-check: refused: no traffic replayer under /traffic (QUICK_TRAFFIC_DIR names one)", file=sys.stderr)
+        return 2
+    try:
+        samples = measure_traffic(base, d, a.timeout) if d else measure(base, a.repeat, a.decode, a.timeout)
+    except RuntimeError as e:
+        print(f"quick-check: {e}", file=sys.stderr)
+        return 2
+    source = "traffic" if d else "probes"
+    record = {"name": a.as_, "engine": pc.engine_label(), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source,
+              "traffic": str(d or ""), "probes": digest(a.decode, a.repeat, source, str(d or "")), "repeat": a.repeat, "decode": a.decode, "samples": samples,
+              **({"reward": round(reward(samples), 4), "gpus": gpu_count()} if d else {})}
+    (OUT / f"{a.as_}.json").write_text(json.dumps(record) + "\n")
+    done = subprocess.run([sys.executable, str(HERE / "parity-check"), "--save", a.as_, "--port", str(a.port), "--host", a.host]
+                          + (["--force"] if a.force else []), capture_output=True, text=True)
+    if done.returncode not in (0, 1):
+        print(f"quick-check: the timings are saved, the parity probes failed: {(done.stderr or done.stdout).strip()[-300:]}", file=sys.stderr)
+        return 2
+    print(f"saved {OUT / (a.as_ + '.json')} ({len(samples)} timed requests" + (f" of the task's traffic, ${record['reward']:.2f}/GPU-h one at a time"
+          if d else " a kind") + f") and parity/{a.as_}.json: the parent for `quick-check P<k> --against {a.as_}`.")
+    return 0
+
+
+def cmd_check(a, base):
+    try:
+        memory = json.loads(MEMORY.read_text())
+    except (OSError, ValueError):
+        memory = {}
+    point = (memory.get("points") or {}).get(a.design) or {}
+    spec = point.get("verification") or {}
+    if spec.get("route") == "load":
+        OUT.mkdir(parents=True, exist_ok=True)
+        return cmd_check_load(a, base, memory, spec)
+    if spec.get("route") != "single":
+        print(f"quick-check: refused: {a.design} has no single check registered: `explore verify {a.design} --route single --parent M<N> "
+              f"--metric 'decode ms/token' --lower-is-better --target '>=N' --why REASON` first", file=sys.stderr)
+        return 2
+    against = a.against or spec.get("parent")
+    try:
+        parent = json.loads((OUT / f"{against}.json").read_text())
+    except (OSError, ValueError):
+        print(f"quick-check: refused: no saved parent quick/{against}.json: run `quick-check save --as {against}` on the parent's server", file=sys.stderr)
+        return 2
+    source = parent.get("source") or "probes"
+    if parent.get("probes") != digest(parent.get("decode", DECODE), parent.get("repeat", REPEAT), source, parent.get("traffic") or ""):
+        print(f"quick-check: refused: quick/{against}.json was taken with other probes; save it again with this version", file=sys.stderr)
+        return 2
+    why = ready(a, base)
+    if why:
+        print(f"quick-check: refused: {why}", file=sys.stderr)
+        return 2
+    OUT.mkdir(parents=True, exist_ok=True)
+    try:
+        samples = (measure_traffic(base, Path(parent["traffic"]), a.timeout) if source == "traffic"
+                   else measure(base, int(parent["repeat"]), int(parent["decode"]), a.timeout))
+    except RuntimeError as e:
+        print(f"quick-check: {e}", file=sys.stderr)
+        return 2
+    parity = subprocess.run([sys.executable, str(HERE / "parity-check"), "--against", against, "--save", f"{a.design}-quick", "--json",
+                             "--port", str(a.port), "--host", a.host] + (["--force"] if a.force else []), capture_output=True, text=True)
+    parity_log = OUT / f"{a.design}-parity.json"
+    parity_log.write_text(parity.stdout or "{}")
+    try:
+        verdict = json.loads(parity.stdout or "{}").get("verdict")
+    except ValueError:
+        verdict = None
+    metric = str(spec.get("metric") or "")
+    lower = bool(spec.get("lower_is_better"))
+    if re.search(r"income|reward", metric, re.I):
+        kind = "reward"
+        if source != "traffic":
+            print("quick-check: refused: the reward needs the task's traffic (no replayer was found when the parent was saved): "
+                  "register a prefill or decode metric, or save the parent again on the traffic", file=sys.stderr)
+            return 2
+        if lower:
+            print(f"quick-check: refused: {a.design}'s check is registered lower-is-better, and the reward is higher-is-better: register it "
+                  "again without --lower-is-better", file=sys.stderr)
+            return 2
+    else:
+        kind = ("ttft_ms" if source == "traffic" else "prefill_ms") if re.search(r"prefill|ttft|first", metric, re.I) else "decode_ms_per_token"
+    ratio, (lo, hi), base_ms = paired(parent["samples"], samples, kind, random.Random(7))
+    if kind == "reward":
+        gpus = gpu_count()                     # one count for both sides
+        baseline, candidate = reward(parent["samples"], gpus), reward(samples, gpus)
+    else:
+        baseline, candidate = (base_ms, base_ms * ratio) if lower else (1000.0 / base_ms, 1000.0 / (base_ms * ratio))
+    result = OUT / f"{a.design}.json"
+    result.write_text(json.dumps({"design": a.design, "against": against, "measure": kind, "ratio": round(ratio, 4), "interval_95": [round(lo, 4), round(hi, 4)],
+                                  "baseline": baseline, "candidate": candidate, "units": "$/GPU-h" if kind == "reward" else "ms" if lower else "a second",
+                                  "source": source, "parity": verdict,
+                                  "engine": pc.engine_label(), "parent": parent["samples"], "candidate_samples": samples}) + "\n")
+    print(f"{a.design}: {kind.replace('_', ' ')} {ratio:.3f}x the parent's {against} per request (95% {lo:.3f} to {hi:.3f}, over "
+          f"{len(medians(samples, kind))} {'requests of the traffic' if source == 'traffic' else 'probes'})"
+          + (f"; the reward ${baseline:.2f} -> ${candidate:.2f}/GPU-h one request at a time" if kind == "reward" else "")
+          + f"; parity {verdict or 'failed'}.")
+    if verdict not in ("exact", "near-tie"):
+        print("quick-check: the parity probes do not pass: the engine computes something else, and nothing is filed. "
+              + (parity.stderr or "").strip()[-300:], file=sys.stderr)
+        return 1
+    impl = implementation_of(a.design, memory, a.implementation)
+    if not impl:
+        print("quick-check: refused: no implementation to file (no delivered patch, no change in the engine's tree): pass --implementation", file=sys.stderr)
+        return 2
+    cmd = [explore_tool(), "verify", a.design, "--result", str(result), "--parity", str(parity_log), "--implementation", impl,
+           "--baseline", f"{baseline:.6g}", "--candidate", f"{candidate:.6g}", "--profile-log", str(result)]
+    if a.dry_run:
+        print(" ".join(cmd))
+        return 0
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    print((done.stdout + done.stderr).strip())
+    return 0 if done.returncode == 0 else 2
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("design", help="`save`, or the design whose registered single check this runs (P<k>)")
+    ap.add_argument("--as", dest="as_", help="with save: the name of the parent's saved run (its M id)")
+    ap.add_argument("--against", help="the parent's saved run (default: the registered check's parent)")
+    ap.add_argument("--implementation", help="the candidate patch or commit (default: the delivered patch, else the engine's tree)")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("SE_PORT", "8000")))
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--source", choices=("auto", "traffic", "probes"), default="auto",
+                    help="with save: the task's AgentX requests (auto: when a replayer is under /traffic) or parity-check's probes")
+    ap.add_argument("--repeat", type=int, default=REPEAT)
+    ap.add_argument("--decode", type=int, default=DECODE)
+    ap.add_argument("--timeout", type=float, default=300)
+    ap.add_argument("--force", action="store_true", help="run even while the server reports other requests")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--load", action="store_true", help="with save: the parent's short window of the task's traffic at its seed and load "
+                                                         "(the check of a design registered `--route load`)")
+    a = ap.parse_args()
+    base = f"http://{a.host}:{a.port}"
+    if a.design == "save":
+        if not a.as_:
+            ap.error("save needs --as NAME (the parent's M id)")
+        return cmd_save(a, base)
+    return cmd_check(a, base)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

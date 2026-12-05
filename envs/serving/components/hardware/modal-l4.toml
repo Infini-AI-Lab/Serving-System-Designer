@@ -1,0 +1,8 @@
+# The engine (SGLang's image and version) is components/engine.toml's, the one pin every task shares.
+environment = "modal"
+gpu_type = "L4"
+gpu_desc = "1 × NVIDIA L4 (24 GB)"
+gpus = 1
+cpus = 8
+memory_mb = 32768
+reference_args = ""

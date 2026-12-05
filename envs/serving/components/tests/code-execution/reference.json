@@ -1,0 +1,21 @@
+{
+  "description": "Python function correctness on all 164 HumanEval+ Mini v0.1.10 problems (2,677 base and plus inputs). One greedy, non-thinking completion per problem through the model's chat template. Generated code runs in a Linux chroot with a non-root identity and syscall allowlist; the parent compares outputs with the canonical solution. Accuracy is calibrated on the reference serving system, not assumed to be 100%.",
+  "workload": {
+    "max_tokens": 4096,
+    "concurrency": 16,
+    "request_timeout_s": 1800,
+    "execution_timeout_s": 30,
+    "execution_memory_mb": 512,
+    "execution_output_bytes": 134217728
+  },
+  "gates": {},
+  "hard_set_ids": [],
+  "gate_rules": {
+    "reference_runs": 3,
+    "sigmas": 5,
+    "sigma_floor": 0.004,
+    "hard_set_accuracy_max": 0.5,
+    "hard_set_accuracy_max_small": 0.75,
+    "hard_set_small_below": 6
+  }
+}

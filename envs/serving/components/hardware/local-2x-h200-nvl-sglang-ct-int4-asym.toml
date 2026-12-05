@@ -1,0 +1,98 @@
+# Two H200 NVLs on the maintainers' host, run through the local backend, with SGLang 0.5.22 (components/engine.toml's
+# image) plus one fix it needs for asymmetric INT4 MoE checkpoints in the compressed-tensors format. Same machine as
+# local-2x-h200-nvl; a hardware component pins its engine, so an engine with a fix is a component of its own.
+environment = "local"
+gpu_type = "H200 NVL"                     # word-matched against nvidia-smi's "NVIDIA H200 NVL"
+gpu_desc = "2 × NVIDIA H200 NVL (141 GB each)"
+gpus = 2
+cpus = 20
+memory_mb = 196608
+base_image = "lmsysorg/sglang:v0.5.22"
+engine = "SGLang 0.5.22 with the compressed-tensors asymmetric INT4 MoE fix"
+engine_source = "/sgl-workspace/sglang"
+reference_args = ""
+
+# Run once in the task image, after /ref/sglang is linked. The image ships a clean checkout (baa9bef); the fix is one
+# commit on it, so an engineer sees it in `git log` and `git diff HEAD~1`.
+#
+# SGLang 0.5.22 cannot load an asymmetric INT4 MoE checkpoint in the compressed-tensors format (pack-quantized, with
+# zero points). Such a checkpoint stores each expert's zero points as [out/8, groups], packed in plain bit order along
+# the output dimension. The MoE weight loader transposes every compressed-tensors tensor to the [groups, out]
+# layout it allocates except the zero points, so loading stops on a shape mismatch; and the Marlin repack converts them
+# as AWQ zero points, undoing an interleave this format never applied, which would give wrong weights wherever the
+# shapes happened to fit. The fix does what vLLM does for this format: transpose the zero points like the other tensors,
+# and unpack them in plain bit order before Marlin's permutation. Symmetric checkpoints have no zero points and take
+# none of the changed paths.
+#
+# The second commit fixes the Marlin MoE kernel for zero points with groups smaller than a pipeline stage (group size 32
+# here; a stage covers 64 or more of K). The kernel loaded one group of zero points per stage, so the stage's later
+# groups were dequantized with stale ones. It now loads them as it loads the scales, which vLLM's copy of the same
+# kernel does. Measured on synthetic experts against a float reference: relative error 0.8% after, 236% before, at
+# group size 32; group sizes 64 and 128 and symmetric checkpoints are unchanged (0.7-0.8%).
+engine_setup = ['''
+set -e
+cd /sgl-workspace/sglang
+python3 - <<'PY'
+from pathlib import Path
+
+def edit(path, old, new, count):
+    p = Path(path)
+    s = p.read_text()
+    assert s.count(old) == count, (path, old, s.count(old))
+    p.write_text(s.replace(old, new))
+
+edit("python/sglang/srt/layers/moe/fused_moe_triton/layer.py",
+     '            and "zero" not in weight_name\n', "", 2)
+p = Path("python/sglang/srt/layers/quantization/marlin_utils.py")
+p.write_text(p.read_text() + """
+
+def moe_packed_to_marlin_zero_points(
+    q_zp_packed: torch.Tensor, size_k: int, size_n: int, num_bits: int
+) -> torch.Tensor:
+    # compressed-tensors packs zero points in plain bit order, without AWQ's
+    # interleave, so they are unpacked as stored before Marlin's permutation.
+    return torch.stack(
+        [
+            marlin_zero_points(
+                unpack_cols(zp, num_bits, size_k, size_n), size_k, size_n, num_bits
+            )
+            for zp in q_zp_packed
+        ]
+    )
+""")
+S = "python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_wNa16_moe.py"
+edit(S, "    moe_awq_to_marlin_zero_points,\n",
+     "    moe_awq_to_marlin_zero_points,\n    moe_packed_to_marlin_zero_points,\n", 1)
+edit(S, "= moe_awq_to_marlin_zero_points(", "= moe_packed_to_marlin_zero_points(", 2)
+PY
+git -c user.name=serving-env -c user.email=serving-env@localhost commit -qam \
+  'compressed-tensors WNA16 MoE: load asymmetric zero points (transpose them, unpack without the AWQ interleave)'
+''', '''
+set -e
+cd /sgl-workspace/sglang
+python3 - <<'PY'
+from pathlib import Path
+
+p = Path("python/sglang/kernels/jit/csrc/gemm/marlin_moe/marlin_template.h")
+s = p.read_text()
+old_rd = (
+    "    } else {\n"
+    "      zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + zp_sh_stride * slice_col + threadIdx.x;\n"
+    "    }\n"
+)
+new_rd = (
+    "    } else if constexpr (group_blocks >= thread_k_blocks) {\n"
+    "      zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) + zp_sh_stride * slice_col + threadIdx.x;\n"
+    "    } else {\n"
+    "      zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks + threadIdx.x / zp_sh_stride) +\n"
+    "                 zp_sh_stride * slice_col + threadIdx.x % zp_sh_stride;\n"
+    "    }\n"
+)
+old_pred = "  bool zp_sh_wr_pred = threadIdx.x < zp_sh_stride;\n"
+new_pred = "  bool zp_sh_wr_pred = zp_sh_stage > 0 && threadIdx.x < zp_sh_stage;\n"
+assert s.count(old_rd) == 1 and s.count(old_pred) == 1, (s.count(old_rd), s.count(old_pred))
+p.write_text(s.replace(old_rd, new_rd).replace(old_pred, new_pred))
+PY
+git -c user.name=serving-env -c user.email=serving-env@localhost commit -qam \
+  'Marlin MoE: load every group of zero points in a stage when a group is smaller than the stage'
+''']

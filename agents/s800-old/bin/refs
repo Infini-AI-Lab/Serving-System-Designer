@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""refs: the code of the related projects, on this machine, to search before you build and when you are stuck.
+
+    refs list                                   the projects, and which are here
+    refs get deepinfer vllm                     shallow-clone them (seconds each; kept until the sandbox is rebuilt)
+    refs grep "chunk.*budget" [--repos deepinfer,sglang] [-i] [--glob '*.py'] [--max 80]
+    refs files deepinfer "qwen|gdn"             the files whose path matches
+    refs show deepinfer deepinfer/models/x.py:120-220
+    refs path deepinfer                         where it is, for your own reading
+
+A project is an alias below or any owner/name on GitHub. `grep` searches the projects already here, and clones the ones
+named with --repos that are not. /ref/sglang is the engine you serve with, pinned; `sglang` here is upstream main,
+which is where a newer version of what you are about to write may already exist.
+
+What to do with a find: write it down where the plan can use it, with its location, and say what it would take here:
+    explore code "DeepInfer budgets each prefill chunk by a fitted cost model" --from deepinfer:deepinfer/x.py:88 --design P3
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+REFS = os.environ.get("REFS_HOME", "/var/tmp/refs")
+ALIASES = {
+    "deepinfer": "deepseek-ai/DeepInfer",
+    "sglang": "sgl-project/sglang", "vllm": "vllm-project/vllm",
+    "flashinfer": "flashinfer-ai/flashinfer", "flashattention": "Dao-AILab/flash-attention",
+    "fla": "fla-org/flash-linear-attention",
+    "deepgemm": "deepseek-ai/DeepGEMM", "deepep": "deepseek-ai/DeepEP", "flashmla": "deepseek-ai/FlashMLA",
+    "trtllm": "NVIDIA/TensorRT-LLM", "cutlass": "NVIDIA/cutlass", "triton": "triton-lang/triton",
+    "lmdeploy": "InternLM/lmdeploy", "mooncake": "kvcache-ai/Mooncake", "lmcache": "LMCache/LMCache",
+    "dynamo": "ai-dynamo/dynamo", "tokenspeed": "lightseekorg/tokenspeed", "mirage": "mirage-project/mirage",
+}
+WHAT = {
+    "deepinfer": "DeepSeek's engine specialised per model and GPU: bounded replay, chunk budgets, confidence-gated drafts",
+    "sglang": "upstream main of the engine you serve: newer kernels, schedulers and model paths than /ref/sglang",
+    "vllm": "the other big engine: its model files, V1 scheduler, spec decode, hybrid/mamba cache manager",
+    "flashinfer": "attention, sampling and MoE kernels SGLang calls; their tuning knobs per GPU",
+    "flashattention": "FA2/FA3 (SM90) source: the prefill kernels and their tile shapes",
+    "fla": "linear-attention (GDN, Mamba-style) Triton kernels: chunked prefill, recurrent decode",
+    "deepgemm": "FP8 GEMM and grouped MoE GEMM for SM90/SM100",
+    "trtllm": "NVIDIA's engine: large; model-specific plugins and kernels",
+}
+MIN_FREE_GB = float(os.environ.get("REFS_MIN_FREE_GB") or 2)   # a clone must not fill the disk the run lives on
+
+
+def repo(name):
+    return ALIASES.get(name.lower(), name)
+
+
+def local(name):
+    return os.path.join(REFS, repo(name).replace("/", "__"))
+
+
+def free_gb(path):
+    os.makedirs(path, exist_ok=True)
+    return shutil.disk_usage(path).free / 2**30
+
+
+def get(name, ref=None, quiet=False):
+    dest = local(name)
+    if os.path.isdir(os.path.join(dest, ".git")):
+        return dest
+    if free_gb(REFS) < MIN_FREE_GB:
+        sys.exit(f"refs: under {MIN_FREE_GB} GB free on {REFS}; not cloning {repo(name)}. Read it with `prsearch` instead.")
+    cmd = ["git", "clone", "-q", "--depth", "1", "--single-branch"] + (["--branch", ref] if ref else []) + \
+          [f"https://github.com/{repo(name)}.git", dest]
+    if not quiet:
+        print(f"refs: cloning {repo(name)} ...", file=sys.stderr)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    if r.returncode:
+        shutil.rmtree(dest, ignore_errors=True)
+        sys.exit(f"refs: could not clone {repo(name)}: {r.stderr.strip()[-300:]}")
+    return dest
+
+
+def here():
+    if not os.path.isdir(REFS):
+        return []
+    found = {}
+    for d in sorted(os.listdir(REFS)):
+        if os.path.isdir(os.path.join(REFS, d, ".git")):
+            found[d.replace("__", "/")] = os.path.join(REFS, d)
+    return list(found.items())
+
+
+def head(path):
+    r = subprocess.run(["git", "-C", path, "log", "-1", "--format=%h %cs"], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def cmd_list(_a):
+    present = dict(here())
+    for alias, full in ALIASES.items():
+        mark = f"here, {head(present[full])}" if full in present else "-"
+        print(f"{alias:15s} {full:32s} {mark:22s} {WHAT.get(alias, '')}")
+    for full, path in present.items():
+        if full not in ALIASES.values():
+            print(f"{'':15s} {full:32s} here, {head(path)}")
+    print(f"\n{REFS}: {free_gb(REFS):.0f} GB free. /ref/sglang is the pinned engine you serve with.")
+
+
+def cmd_get(a):
+    for name in a.names:
+        path = get(name, a.ref)
+        print(f"{repo(name)}: {path} ({head(path)})")
+
+
+def alias_of(full):
+    """The alias a repository is named by here (`refs show <alias> PATH`), or its own name when it has none."""
+    return next((a for a, r in ALIASES.items() if r.lower() == full.lower()), full.split("/")[-1].lower())
+
+
+def targets(names):
+    if names:
+        return [(repo(n), get(n, quiet=False)) for n in names.split(",") if n]
+    found = here()
+    if not found:
+        sys.exit("refs: nothing cloned yet. `refs get deepinfer sglang vllm`, or name them with --repos.")
+    return found
+
+
+def cmd_grep(a):
+    shown = 0
+    for full, path in targets(a.repos):
+        cmd = ["git", "-C", path, "grep", "-n", "-I", "-E", "--no-color"] + (["-i"] if a.i else []) + ["-e", a.pattern]
+        if a.glob:
+            cmd += ["--", a.glob]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        for line in r.stdout.splitlines():
+            if shown >= a.max:
+                print(f"... more: narrow it with --repos, --glob or a longer pattern (--max {a.max})")
+                return
+            print(f"{alias_of(full)}:{line[:300]}")              # the alias `refs show` takes, not the directory's name
+            shown += 1
+    if not shown:
+        print("no match. Try other words for the same idea: the kernel or class name, the config key, the paper's term.")
+
+
+def cmd_files(a):
+    path = get(a.name)
+    r = subprocess.run(["git", "-C", path, "ls-files"], capture_output=True, text=True)
+    pat = re.compile(a.pattern or ".", re.I)
+    rows = [f for f in r.stdout.splitlines() if pat.search(f)]
+    print("\n".join(rows[:a.max]) + (f"\n... {len(rows) - a.max} more" if len(rows) > a.max else ""))
+
+
+def cmd_show(a):
+    path = get(a.name)
+    m = re.fullmatch(r"([^\n:]+?)(?::(\d+)(?:-(\d+))?)?", a.where.strip())
+    if not m:
+        sys.exit(f"refs: {a.where!r} is not PATH or PATH:START-END")
+    rel, start, end = m.group(1), int(m.group(2) or 1), m.group(3)
+    end = int(end) if end else start + (199 if m.group(2) is None else 120)
+    try:
+        lines = open(os.path.join(path, rel), errors="replace").read().splitlines()
+    except OSError as e:
+        sys.exit(f"refs: {e}. `refs files {a.name} WORD` finds the path.")
+    for i in range(max(1, start), min(len(lines), end) + 1):
+        print(f"{i:6d}  {lines[i - 1]}")
+    if end < len(lines):
+        print(f"... {len(lines)} lines; `refs show {a.name} {rel}:{end + 1}-{end + 200}` for more")
+
+
+def cmd_path(a):
+    print(get(a.name))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="refs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list").set_defaults(func=cmd_list)
+    s = sub.add_parser("get"); s.add_argument("names", nargs="+"); s.add_argument("--ref"); s.set_defaults(func=cmd_get)
+    s = sub.add_parser("grep"); s.add_argument("pattern"); s.add_argument("--repos"); s.add_argument("-i", action="store_true")
+    s.add_argument("--glob"); s.add_argument("--max", type=int, default=80); s.set_defaults(func=cmd_grep)
+    s = sub.add_parser("files"); s.add_argument("name"); s.add_argument("pattern", nargs="?")
+    s.add_argument("--max", type=int, default=200); s.set_defaults(func=cmd_files)
+    s = sub.add_parser("show"); s.add_argument("name"); s.add_argument("where"); s.set_defaults(func=cmd_show)
+    s = sub.add_parser("path"); s.add_argument("name"); s.set_defaults(func=cmd_path)
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

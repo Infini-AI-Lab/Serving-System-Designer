@@ -1,0 +1,26 @@
+name = "claude-code"
+description = "Claude Code CLI in one print-mode session; hooks keep it working until the task deadline."
+
+[config]                                  # defaults; override with runner --set key=value
+version = "2.1.271"                       # npm @anthropic-ai/claude-code, installed by install.sh
+model = "accounts/fireworks/models/glm-5p3"
+base_url = "https://api.fireworks.ai/inference"   # Claude Code appends /v1/messages
+# OpenRouter serves the same model: model "z-ai/glm-5.3", base_url "https://openrouter.ai/api",
+# and the key below read from ~/.openrouter_api_key. Both speak the Anthropic Messages API.
+effort = "max"                            # low | medium | high | xhigh | max
+max_budget_usd = 0
+max_retries = 5                           # consecutive failed sessions before the harness gives up
+notes_wait_s = 1200                       # Stop hook: how long to wait for running work before nudging the agent
+
+[secrets]                                 # variable in the sandbox = where the runner reads it on the host
+AGENT_API_KEY = [
+    # Claude models on api.anthropic.com run on an explicit API key or on a Claude account's login (claude_login / AGENT_LOGIN_TOKEN).
+    { match_base_url = "api.anthropic.com", env = "AGENT_API_KEY", claude_login = "~/.claude/.credentials.json", optional = true },
+    { match_base_url = "openrouter.ai", env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+    { match_base_url = "fireworks.ai",  env = "FIREWORKS_API_KEY",  file = "~/.fireworks_api_key" },
+    { env = "AGENT_API_KEY" },
+]
+# Optional long-lived Claude login token (`claude setup-token`; first line of ~/.claude_login_token or AGENT_LOGIN_TOKEN).
+AGENT_LOGIN_TOKEN = [
+    { match_base_url = "api.anthropic.com", env = "AGENT_LOGIN_TOKEN", file = "~/.claude_login_token", optional = true },
+]

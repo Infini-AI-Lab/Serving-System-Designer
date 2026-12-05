@@ -1,0 +1,3 @@
+name = "oracle"
+description = "Runs the environment's reference solution (TASK_ORACLE) and declares the task finished. No model."
+[config]

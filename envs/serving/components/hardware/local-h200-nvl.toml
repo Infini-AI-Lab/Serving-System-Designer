@@ -1,0 +1,12 @@
+# The engine (SGLang's image and version) is components/engine.toml's, the one pin every task shares.
+# A machine outside any cloud: one H200 NVL on the maintainers' host, run through the local backend
+# (backends/local_docker.py). `environment` is the backend a run uses unless --backend or $SERVING_ENV_BACKEND
+# says otherwise; the local backend refuses a GPU that is not this one, because every reference number in the
+# task was measured on it.
+environment = "local"
+gpu_type = "H200 NVL"                     # word-matched against nvidia-smi's "NVIDIA H200 NVL"
+gpu_desc = "1 × NVIDIA H200 NVL (141 GB)" # nvidia-smi reports 143,771 MiB
+gpus = 1
+cpus = 16
+memory_mb = 131072
+reference_args = ""

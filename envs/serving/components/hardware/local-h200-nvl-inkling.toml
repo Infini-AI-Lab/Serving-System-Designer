@@ -1,0 +1,11 @@
+# Single H200 NVL with the SGLang image used for Inkling calibration.
+environment = "local"
+gpu_type = "H200 NVL"                     # word-matched against nvidia-smi's "NVIDIA H200 NVL"
+gpu_desc = "1 × NVIDIA H200 NVL (141 GB)"
+gpus = 1
+cpus = 16
+memory_mb = 131072
+base_image = "lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de"
+engine = "SGLang Inkling 2 Mini"
+engine_source = "/sgl-workspace/sglang"
+reference_args = ""

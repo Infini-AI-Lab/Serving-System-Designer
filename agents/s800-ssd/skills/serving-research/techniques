@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""techniques: look a technique up in the skills' catalogs, by the measured loss it removes.
+
+    techniques                                   what is catalogued: entries by skill and by stage
+    techniques --signal map.decode               every technique, of any skill, that moves this measured signal
+    techniques --stage decode                    ... or that works on this stage of a request's time
+    techniques --skill serving-cache             one skill's catalog, one line an entry
+    techniques draft depth                       entries holding every word (name, mechanism, where, fails)
+    techniques show "adaptive draft"             one entry whole: where the code is, how to measure it, its bound,
+                                                 when it fails, its sources, and its script
+    techniques ... --json                        the same as data (the self-improving process reads this)
+    techniques --check [--codebook FILE]         every catalog is well formed; exit 1 and the reasons otherwise
+
+A skill's page explains a layer. Its catalog (`techniques.md` beside the page, and `techniques-<part>.md` where it is split) is the list of what can be built in that
+layer, one entry a technique, each stating which measured signal it moves. A profile names a loss by its signal
+(`explore map M<k>`, `roofline run M<k>`: `map.decode`, `step.decode_ms`, `kernel.attention`, ...), and the skills are
+divided by layer, so the way from a profile to the candidates is this lookup, across every skill at once. It ranks
+nothing and recommends nothing: which technique fits is decided from the entry's `measure` line, on your own run.
+
+An entry, in a catalog:
+
+    ## Name of the technique
+    - signals: map.decode, step.decode_ms        ids from the codebook (serving-plan's codebook.md); the first is the one it moves most
+    - stage: decode                              decode | prefill | cache | queue | memory | host | any
+    - mechanism: what it changes and why that removes the loss, in a sentence or two
+    - where: the engine's files and functions it touches (a pattern `refs grep` finds), and where its code exists
+    - measure: the command that shows it applies to this run, and the number that should move
+    - bound: how to compute the most it can give from the profile (the share it acts on, and the part of it that goes)
+    - fails: when it does not apply, and how it goes wrong
+    - sources: a paper, repository, pull request or documentation page, by URL; more than one separated by `;`
+
+    ```bash
+    # optional: the smallest script that checks or measures it
+    ```
+"""
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+FIELDS = ("signals", "stage", "mechanism", "where", "measure", "bound", "fails", "sources")
+STAGES = ("decode", "prefill", "cache", "queue", "memory", "host", "any")
+NAME = "techniques*.md"          # a skill's catalog; a long one may be split (techniques-<part>.md), one file a CLI can load whole
+FIELD = re.compile(r"^- (\w+):\s*(.*)$")
+
+
+def roots():
+    """Where the skills are: named, or this tool's own install (skills/<skill>/techniques beside every other skill)."""
+    named = os.environ.get("TECHNIQUES_ROOT")
+    return [Path(p) for p in named.split(os.pathsep) if p] if named else [HERE.parent]
+
+
+def parse(path):
+    """The entries of one catalog, in order."""
+    entries, cur, key, fence = [], None, None, False
+    for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        if line.startswith("```"):
+            fence = not fence
+            if cur is not None:
+                cur["script"].append(line)
+            continue
+        if fence:
+            if cur is not None:
+                cur["script"].append(line)
+            continue
+        if line.startswith("## "):
+            cur = {"name": line[3:].strip(), "skill": path.parent.name, "file": str(path), "line": n, "script": [], **{f: "" for f in FIELDS}}
+            entries.append(cur)
+            key = None
+            continue
+        if cur is None:
+            continue
+        found = FIELD.match(line)
+        if found and found.group(1) in FIELDS:
+            key = found.group(1)
+            cur[key] = found.group(2).strip()
+        elif key and line.startswith("  ") and line.strip():
+            cur[key] += " " + line.strip()                      # a field continued on an indented line
+        elif not line.strip():
+            key = None
+    for e in entries:
+        e["signals"] = [s.strip() for s in e["signals"].split(",") if s.strip()]
+        e["script"] = "\n".join(e["script"]).strip()
+    return entries
+
+
+def load():
+    out = []
+    for root in roots():
+        for path in sorted(root.glob(f"*/{NAME}")):
+            out += parse(path)
+    return out
+
+
+def matches(e, a):
+    if a.signal and not any(s == a.signal or s.startswith(a.signal + ".") or a.signal.startswith(s + ".") for s in e["signals"]):
+        return False
+    if a.stage and e["stage"] not in (a.stage, "any"):
+        return False
+    if a.skill and e["skill"] != a.skill:
+        return False
+    text = " ".join([e["name"], e["mechanism"], e["where"], e["fails"], e["measure"], " ".join(e["signals"])]).lower()
+    return all(w.lower() in text for w in a.words)
+
+
+def line_of(e):
+    return f"{e['name']}  [{e['skill']}; {e['stage']}; {', '.join(e['signals'][:3])}]\n    {e['mechanism'][:230]}\n    {e['file']}:{e['line']}"
+
+
+def whole(e):
+    rows = [f"## {e['name']}  ({e['skill']})"] + [f"- {f}: {', '.join(e[f]) if f == 'signals' else e[f]}" for f in FIELDS]
+    return "\n".join(rows + ([e["script"]] if e["script"] else []) + [f"({e['file']}:{e['line']})"])
+
+
+def known_signals(path):
+    try:
+        return {s["id"] for s in json.loads(Path(path).read_text())["signals"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
+def check(entries, codebook):
+    known = known_signals(codebook) if codebook else set()
+    bad, seen = [], set()
+    for e in entries:
+        at = f"{e['file']}:{e['line']} ({e['name']})"
+        for f in FIELDS:
+            if not e[f]:
+                bad.append(f"{at}: no `{f}`")
+        if e["stage"] and e["stage"] not in STAGES:
+            bad.append(f"{at}: stage `{e['stage']}` is not one of {', '.join(STAGES)}")
+        if known:
+            bad += [f"{at}: `{s}` is not a signal of the codebook" for s in e["signals"] if s not in known]
+        if e["sources"] and not re.search(r"https?://\S+", e["sources"]):
+            bad.append(f"{at}: `sources` names no URL")
+        if (e["skill"], e["name"].lower()) in seen:
+            bad.append(f"{at}: a second entry of this name in the skill")
+        seen.add((e["skill"], e["name"].lower()))
+    return bad
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("words", nargs="*")
+    ap.add_argument("--signal")
+    ap.add_argument("--stage", choices=STAGES)
+    ap.add_argument("--skill")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--codebook", default="")
+    a = ap.parse_args()
+    entries = load()
+    if a.check:
+        codebook = a.codebook or next((str(r / "serving-plan" / "codebook.json") for r in roots() if (r / "serving-plan" / "codebook.json").is_file()), "")
+        bad = check(entries, codebook)
+        print("\n".join(bad) if bad else f"{len(entries)} techniques in {len({e['file'] for e in entries})} catalogs: well formed")
+        return 1 if bad else 0
+    if a.words and a.words[0] == "show":
+        want = " ".join(a.words[1:]).lower()
+        found = [e for e in entries if e["name"].lower() == want] or [e for e in entries if want and want in e["name"].lower()]
+        if not found:
+            sys.exit(f"techniques: no entry named like `{want}`. `techniques {want}` searches the text.")
+        print(json.dumps(found, indent=1) if a.json else "\n\n".join(whole(e) for e in found[:5]))
+        return 0
+    if not (a.words or a.signal or a.stage or a.skill):
+        if a.json:
+            print(json.dumps(entries, indent=1))
+            return 0
+        if not entries:
+            print("techniques: no catalog is installed (a skill's techniques.md).")
+            return 0
+        by_skill, by_stage = {}, {}
+        for e in entries:
+            by_skill[e["skill"]] = by_skill.get(e["skill"], 0) + 1
+            by_stage[e["stage"]] = by_stage.get(e["stage"], 0) + 1
+        print(f"{len(entries)} techniques. By skill: " + ", ".join(f"{k} {v}" for k, v in sorted(by_skill.items())) + ".")
+        print("By stage: " + ", ".join(f"{k} {v}" for k, v in sorted(by_stage.items(), key=lambda kv: -kv[1])) + ".")
+        print("Look one up by the loss your profile names: `techniques --signal map.decode`, `--stage prefill`, words, or `show NAME`.")
+        return 0
+    found = [e for e in entries if matches(e, a)]
+    if a.json:
+        print(json.dumps(found, indent=1))
+    elif not found:
+        print("techniques: nothing catalogued matches. Widen it (`--stage`, fewer words), or it is not in a catalog yet: search the "
+              "field (`refs grep`, `prsearch search`) and file what you find with its source.")
+    else:
+        print("\n".join(line_of(e) for e in found))
+        print(f"\n{len(found)} entries. `techniques show NAME` prints one whole. The `measure` line of an entry says whether it applies to your run.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

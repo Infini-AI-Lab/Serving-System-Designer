@@ -1,0 +1,22 @@
+{
+ "layers": {
+  "architecture": 0.0736,
+  "cache": 0.0408,
+  "config": 0.3214,
+  "engine": 0.08,
+  "kernel": 0.049,
+  "scheduler": 0.0098,
+  "speculative": 0.0
+ },
+ "engagements": {
+  "architecture": 1,
+  "cache": 5,
+  "config": 6,
+  "engine": 3,
+  "kernel": 4,
+  "scheduler": 5,
+  "speculative": 3
+ },
+ "from": "6 finished engagements' dev runs",
+ "made_by": "agents/s800-ssd/replay_ledgers.py --priors"
+}

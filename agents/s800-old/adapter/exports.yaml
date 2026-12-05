@@ -1,0 +1,7 @@
+# What the acting agent receives from this adapter: ADAPTER.md as context (S800 composes it into the always-on file,
+# after its fixed rules), the skills, and the role pages. S800 deploys the adapter itself: its installer puts the
+# skills beside S800's tools and the role pages beside its other roles, and during an engagement
+# agents/s800-old/hermit/pipeline.py lays each accepted version over them.
+context: ADAPTER.md
+skills: skills
+agents: agents

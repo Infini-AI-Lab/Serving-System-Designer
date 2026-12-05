@@ -1,0 +1,55 @@
+# Run artifacts: transcripts, deliverables, acceptance results
+runs/
+# Runner logs and local calibration output
+logs/
+calibration/
+.venv
+# Rendered previews (envs/*/build)
+build/
+__pycache__/
+*.pyc
+
+# tasks composed in the console
+envs/serving/tasks/demo-*
+
+# Per-task calibration is measurement output, not recipe: it lives in the HuggingFace dataset
+# (envs/serving/tools/calibration.py), one set per model x hardware x traffic x tests combination.
+envs/serving/tasks/*/baseline.json
+envs/serving/tasks/*/calibration/
+
+# Task calibration is measurement output, pulled from HuggingFace by task id (calibration_store.py).
+envs/serving/.calibration/
+
+# Built task entries (assembled by tools/task_build.py) and the pulled dataset cache.
+envs/serving/build/
+envs/serving/.tasks/
+
+# The grader's hidden evaluation set is measurement output like the rest of a task: it lives in the
+# task entry in the dataset, never in git, and never in the agent's image.
+envs/serving/tasks/*/grader/*
+# The best income on record is the one thing here that is meant to be seen: the brief states it.
+!envs/serving/tasks/*/grader/record.json
+
+# Customer engagements composed in the console: their entries, measurements and logs (ui/)
+engagements/
+
+# API keys dropped into the checkout by hand
+.openrouter
+.*_api_key
+.daytona
+.gh_token
+.hf_token
+.huggingface_token
+
+# LaTeX build by-products (main.pdf is kept)
+
+# Candidate harnesses the continual-learning gate builds from a diff; never committed
+agents/.candidates/
+
+# third_party/: Harbor and Hermit are git submodules (.gitmodules), installed by setup.sh
+
+# Local plans, reports, and research notes
+roadmap/
+# a test run's roofline counters land here (SE_SCRATCH relative); never part of the harness
+1/
+agents/s800-ssd/1/

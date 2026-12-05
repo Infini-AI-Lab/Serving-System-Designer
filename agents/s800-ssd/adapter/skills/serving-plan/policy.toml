@@ -1,0 +1,34 @@
+# The harness's policy: what S800 itself decides while the agent works, and the agent does not (`explore policy` shows
+# it; the hook, `sweep` and the builder line read it). The self-improving process moves one knob a step, inside its
+# range, after playing the rest of the engagement forward under the move on the record's rates and this engagement's
+# own results; every move is a version of this file. The design manager clamps every value to its range whatever
+# this file says. S800 ships with race = false, build = 0, rework = false, attempts = 1, wait = 1, design = false, focus = false,
+# late = true, quick = false, idle = false, screen = true. Each move is priced per dollar of the sessions it starts (harness.toml hermit_point_usd).
+#
+# name = value              # what it decides                                                          [range]
+race = false                # every traffic window is raced against the best run on its seed, and one  [false, true]
+                            # that is clearly behind part-way is stopped (as `sweep --race` does)
+build = 0                   # the builders the self-improving process keeps working on the build line  [0, 3]
+rework = false              # ... take a design that lost with a paying part before a new design       [false, true]
+attempts = 1                # how many times such a design is taken up again                           [1, 3]
+wait = 1                    # long foreground waits the hook moves to the background while the build   [0, 2]
+                            # line has room: 0 none, 1 the first of each traffic run, 2 every one
+design = false              # with nothing left to build or to take up again, the process asks the     [false, true]
+                            # designer for candidates and adds its first two as designs
+focus = false               # direction reviews: when the profile's largest loss is >= 30% of request   [false, true]
+                            # time and >= 2x the share the next experiment acts on, `explore` holds the
+                            # search to it (search.json `focus`) until it is acted on or overridden with
+                            # evidence. Priced on the record's design windows (hermit/direction.py)
+late = true                 # the process's builders take a new design after the third; false: from the  [false, true]
+                            # fourth design on they take only designs that lost with a paying part (a
+                            # fourth or later new design's first run paid 0 of 9 times, a second try 9 of 22)
+quick = false               # a request-local design (kernel, engine host path, architecture, speculative) [false, true]
+                            # is checked first with paired single requests (`quick-check`), minutes instead
+                            # of a traffic window; one that passes is validated on traffic with the stack
+idle = false                # a long wait the hook moves to the background names one quick task for it     [false, true]
+                            # (`explore idle`: a delivered patch to integrate first, a post-mortem, an offer)
+screen = true               # a design's first traffic run is a short screen (240 s) paired with a screen  [false, true]
+                            # of its parent on the same seed and load (one on record is reused); only a
+                            # screen not behind its parent's by more than noise is promoted to the full
+                            # window, which stays the record. A screen is never a best or a kept result.
+                            # Advice: `explore work P<k> --full --why` runs the full window first

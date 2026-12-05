@@ -1,0 +1,19 @@
+name = "opencode"
+description = "opencode CLI (sst/opencode) driven turn by turn: the brief on stdin, then --continue until the deadline."
+
+[config]                                  # defaults; override with runner --set key=value
+version = "1.18.31"                       # installed by install.sh from the official installer
+model = "openrouter/z-ai/glm-5.3"         # provider/model, as opencode's -m expects
+variant = "max"                           # provider-specific reasoning effort ("" to leave it unset)
+turn_timeout_s = 3600                     # a single turn that hangs is killed, and the loop continues
+max_retries = 5                           # consecutive failed turns before giving up
+
+[secrets]                                 # variable in the sandbox = where the runner reads it on the host
+# Either provider: the entry whose match_base_url appears in the configured base_url wins. The last entry
+# is this harness's own default, for a config that names no base_url at all.
+AGENT_API_KEY = [
+    { match_base_url = "openrouter.ai", env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+    { match_base_url = "fireworks.ai",  env = "FIREWORKS_API_KEY",  file = "~/.fireworks_api_key" },
+    { env = "AGENT_API_KEY" },
+    { env = "OPENROUTER_API_KEY", file = "~/.openrouter_api_key" },
+]

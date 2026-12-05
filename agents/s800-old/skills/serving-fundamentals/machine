@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""The numbers your design is against, measured in about a minute.
+
+    machine                 # what the GPU is, what the model costs, and what the engine chose
+
+Every engagement rediscovers the same half-dozen facts by hand: how big the weights are, how much memory is left
+for cache after they load, what the engine capped the running batch at and why, and what per-token latency the
+hardware makes possible at all. This asks rather than assumes -- it reads the device, the checkpoint and the
+server's own log, so it is correct on hardware nobody calibrated.
+
+Run it in the first fifteen minutes, and again after any change to the memory split.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def sh(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return p.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def human(n, unit="B"):
+    for suffix in ("", "K", "M", "G", "T"):
+        if abs(n) < 1024:
+            return f"{n:.1f}{suffix}{unit}"
+        n /= 1024
+    return f"{n:.1f}P{unit}"
+
+
+def device():
+    out = sh("nvidia-smi --query-gpu=name,memory.total,memory.used,compute_cap,driver_version "
+             "--format=csv,noheader")
+    print("== the machine ==")
+    for line in out.splitlines():
+        print(f"  {line}")
+    ram = sh("free -g | awk '/^Mem:/ {print $2}'")
+    print(f"  {sh('nproc')} CPUs, {ram} GB host RAM (this container's share, not the host's)")
+
+
+def weights(model_path):
+    """How many bytes of parameters, from the checkpoint itself."""
+    files = glob.glob(os.path.join(model_path, "*.safetensors")) or glob.glob(os.path.join(model_path, "*.bin"))
+    total = sum(os.path.getsize(f) for f in files) if files else 0
+    print("\n== the model ==")
+    print(f"  {model_path}")
+    if total:
+        print(f"  weights on disk: {human(total)} across {len(files)} file(s)")
+    cfg_path = Path(model_path) / "config.json"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text())
+        except ValueError:
+            return total
+        text = cfg.get("text_config", cfg)
+        for key in ("num_hidden_layers", "hidden_size", "num_attention_heads", "num_key_value_heads",
+                    "head_dim", "vocab_size", "max_position_embeddings", "torch_dtype"):
+            if key in text:
+                print(f"  {key}: {text[key]}")
+        # The parts that decide whether the memory is per-token or per-request.
+        hybrid = {k: v for k, v in text.items()
+                  if re.search(r"linear|mamba|ssm|conv|full_attention|layer_types|nextn|mtp", k, re.I)}
+        for k, v in list(hybrid.items())[:8]:
+            v = str(v)
+            print(f"  {k}: {v[:110]}{'...' if len(v) > 110 else ''}")
+        if hybrid:
+            print("  ^ hybrid or draft-head fields: state pools and speculative decoding live here")
+    return total
+
+
+def engine_log(path="/tmp/server.log"):
+    """What the engine decided at startup, in its own words. This is where a silent clamp shows up."""
+    if not Path(path).exists():
+        print(f"\n== the engine ==\n  no {path} yet; start a server and run this again")
+        return
+    print(f"\n== what the engine chose (from {path}) ==")
+    patterns = (r"max_running_requests", r"capped to", r"KV Cache is allocated", r"#tokens:", r"Memory pool end",
+                r"[Mm]amba", r"state.*pool", r"Capture cuda graph", r"cuda_graph_max_bs", r"avail mem")
+    seen = set()
+    for line in Path(path).read_text(errors="replace").splitlines():
+        for pattern in patterns:
+            if re.search(pattern, line):
+                key = re.sub(r"[\d.]+", "#", line)[-90:]
+                if key not in seen:
+                    seen.add(key)
+                    print(f"  {line.strip()[:160]}")
+                break
+    if not seen:
+        print("  nothing matched; the engine may name these differently -- read the log yourself")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default=os.environ.get("MODEL_PATH", ""), help="the checkpoint directory")
+    ap.add_argument("--log", default="/tmp/server.log")
+    ap.add_argument("--bandwidth", action="store_true", help="(moved: `roofline` has this GPU's measured ceilings)")
+    args = ap.parse_args()
+
+    model = args.model
+    if not model:
+        found = glob.glob("/models/*")
+        model = found[0] if found else ""
+    device()
+    if not model:
+        print("\n== the model ==\n  no checkpoint found; pass --model or set MODEL_PATH")
+    total = weights(model) if model else 0
+    engine_log(args.log)
+    print("\n  What this GPU sustains, and what a run did against it, are in `roofline`.")
+
+
+if __name__ == "__main__":
+    main()

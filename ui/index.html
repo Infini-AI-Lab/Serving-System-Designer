@@ -1,0 +1,1189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Serving Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0b0e12; --panel:#11161c; --panel2:#151b23; --line:#222b36; --line2:#2c3744;
+  --text:#d7dee7; --dim:#8593a3; --faint:#5b6878;
+  --accent:#4fd1c5; --accent2:#7aa2ff; --ok:#3fb950; --warn:#d29922; --fail:#f85149; --run:#58a6ff;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace; --sans:"IBM Plex Sans",system-ui,sans-serif;
+  --top:118px;                       /* header + stepper: what sticky panels sit under */
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans)}
+a{color:var(--accent2)}
+button{font:500 13px var(--sans);color:var(--text);background:var(--panel2);border:1px solid var(--line2);border-radius:6px;padding:7px 14px;cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){border-color:var(--accent)}
+button.primary{background:#0f3d39;border-color:#1f6f67;color:#bff5ee}
+button.primary:hover:not(:disabled){background:#135049}
+button.danger{background:#3a1416;border-color:#6e2426;color:#ffc9c6}
+button:disabled{opacity:.45;cursor:not-allowed}
+
+/* ------------------------------------------------ chrome */
+.top{position:sticky;top:0;z-index:10;background:#0d1117;border-bottom:1px solid var(--line)}
+header{display:flex;align-items:center;gap:14px;padding:10px 20px;flex-wrap:wrap}
+header .brand{font:600 15px var(--mono);letter-spacing:.02em}
+header .brand b{color:var(--accent)}
+header .eid{font:12px var(--mono);color:var(--dim)}
+header .sp{flex:1}
+.pill{font:11px var(--mono);padding:2px 8px;border-radius:10px;border:1px solid var(--line2);color:var(--dim);white-space:nowrap}
+.stepper{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--line)}
+.step{padding:9px 20px;cursor:pointer;position:relative;display:flex;gap:12px;align-items:center;border-right:1px solid var(--line);min-width:0}
+.step:last-child{border-right:0}
+.step .n{font:600 20px var(--mono);color:var(--faint)}
+.step .t{font:600 14px var(--sans)}
+.step .s{font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.step > div:last-child{min-width:0}
+.step.active{background:var(--panel2)}
+.step.active .n{color:var(--accent)}
+.step.active::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--accent)}
+.st-pending{color:var(--faint)} .st-running{color:var(--run)} .st-ok,.st-done{color:var(--ok)}
+.st-fail,.st-interrupted{color:var(--fail)} .st-stopped,.st-warn{color:var(--warn)}
+
+main{padding:16px 20px 24px}
+.gpubar{display:flex;align-items:center;gap:10px;padding:6px 20px;border-top:1px solid var(--line);font:11px var(--mono);color:var(--dim);flex-wrap:wrap}
+.gpubar .gl{text-transform:uppercase;letter-spacing:.08em;color:var(--faint)}
+.gpubar .gsum{color:var(--text)}
+.gtiles{display:flex;gap:5px;flex-wrap:wrap}
+.gtile{width:62px;border:1px solid var(--line2);border-radius:5px;padding:3px 5px;background:#0a0d11;cursor:default}
+.gtile .gi{display:flex;justify-content:space-between}
+.gtile .gm,.gtile .gu{height:3px;background:#1a2129;border-radius:2px;margin-top:3px;overflow:hidden}
+.gtile .gm>div{height:100%;background:#6b7a8c}.gtile .gu>div{height:100%;background:var(--run)}
+.gtile.free{border-color:#1f6f45}.gtile.free .gs{color:var(--ok)}
+.gtile.ours{border-color:var(--accent);background:#0f2724}.gtile.ours .gs{color:var(--accent)}
+.gtile.busy .gs{color:var(--faint)}
+.gpubar .gage{margin-left:auto;color:var(--faint)}
+.stage{display:none}
+.stage.show{display:block}
+
+/* ------------------------------------------------ stage 1: form + sticky validation panel */
+.configure{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(360px,1fr);gap:16px;align-items:start}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;min-width:0}
+.card.wide{grid-column:1 / -1}
+.card h3{margin:0 0 6px;font:600 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+label{display:block;font-size:12px;color:var(--dim);margin:8px 0 4px}
+input,select,textarea{width:100%;font:13px var(--mono);color:var(--text);background:#0a0d11;border:1px solid var(--line2);border-radius:6px;padding:7px 9px}
+textarea{min-height:76px;resize:vertical}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.hint{font-size:11px;color:var(--faint);margin-top:4px}
+.held{font:11px var(--mono);color:var(--ok);margin-left:6px}
+.seg{display:flex;border:1px solid var(--line2);border-radius:6px;overflow:hidden}
+.seg label{flex:1;margin:0;text-align:center;padding:7px 0;cursor:pointer;color:var(--dim);font:500 12px var(--mono)}
+.seg input{display:none}
+.seg label:has(input:checked){background:#0f3d39;color:#bff5ee}
+.testrow{display:flex;gap:6px;margin-bottom:6px}
+.testrow input{flex:1}
+.testrow button{padding:4px 10px}
+.link{background:none;border:0;color:var(--accent2);padding:0;font-size:12px}
+.sub{margin-top:10px;padding:10px;border:1px dashed var(--line2);border-radius:8px}
+.sub .who{font:12px var(--mono)}
+
+.panel{position:sticky;top:calc(var(--top) + 16px);height:calc(100vh - var(--top) - 32px);min-height:460px;display:flex;flex-direction:column;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.panel .head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.checks{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:8px;overflow:auto;flex:1 1 55%;min-height:120px}
+.checks li{display:grid;grid-template-columns:20px 118px 1fr;gap:8px;padding:7px 10px;border-bottom:1px solid var(--line);font-size:13px}
+.checks li:last-child{border-bottom:0}
+.checks .i{font:600 13px var(--mono)}
+.checks .l{color:var(--dim)}
+.checks .d{font:12px var(--mono);word-break:break-word;min-width:0}
+.panel .term{flex:1 1 45%;min-height:120px;height:auto}
+
+.wizard{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+.wizard button{font:500 12px var(--mono);padding:6px 12px;border-radius:16px;color:var(--dim)}
+.wizard button.on{border-color:var(--accent);color:#bff5ee;background:#0f3d39}
+.wizard button.done{color:var(--text)}
+.wizard button.done::before{content:"✓ ";color:var(--ok)}
+.wizard button:disabled{opacity:.35}
+.wpage{display:none;border:0;margin:0;padding:0;min-width:0}
+.wpage.show{display:block}
+.wpage .card{max-width:960px}
+.catalog{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
+.catalog .item{text-align:left;white-space:normal;padding:10px 12px;border-radius:8px;background:#0a0d11;display:flex;flex-direction:column;gap:4px}
+.catalog .item b{font:600 13px var(--sans);color:var(--text)}
+.catalog .item span{font-size:12px;color:var(--dim);line-height:1.4}
+.catalog .item code{font:11px var(--mono);color:var(--faint)}
+.catalog .item em{font:11px var(--mono);font-style:normal;color:var(--warn)}
+.catalog .item em.ok{color:var(--dim)}
+.catalog .item.on{border-color:var(--accent);background:#0f2724}
+.catalog .item.on b::before{content:"✓ ";color:var(--accent)}
+.lead{margin:0 0 6px;color:var(--dim);font-size:13px}
+.wnav{display:flex;gap:10px;align-items:center;justify-content:space-between;margin-top:14px;max-width:960px}
+.review{display:grid;grid-template-columns:minmax(0,1fr) minmax(380px,1.1fr);gap:16px;align-items:start}
+.review .card{max-width:none}
+.review .panel{position:sticky;top:calc(var(--top) + 16px);height:calc(100vh - var(--top) - 96px)}
+.rv{display:grid;grid-template-columns:130px 1fr;gap:6px 12px;font:12px var(--mono);margin-top:6px}
+.rv dt{color:var(--dim)} .rv dd{margin:0;word-break:break-word}
+.rv .grp{grid-column:1 / -1;font:600 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin-top:8px;display:flex;justify-content:space-between}
+.rv .grp a{text-transform:none;letter-spacing:0;font-weight:400}
+.miss{color:var(--warn)}
+.fielderr{border-color:var(--fail) !important}
+.stale{color:var(--warn)}
+
+/* ------------------------------------------------ shared */
+.term{background:#07090c;border:1px solid var(--line);border-radius:8px;font:12px/1.5 var(--mono);color:#b9c4cf;padding:10px 12px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.term .ts{color:var(--faint)} .term .ok{color:var(--ok)} .term .fail{color:var(--fail)} .term .warn{color:var(--warn)} .term .hi{color:var(--accent)}
+.banner{padding:10px 12px;border-radius:8px;font-size:13px;border:1px solid}
+.banner.fail{background:#2a1214;border-color:#6e2426;color:#ffd1ce}
+.banner.ok{background:#0e2a1a;border-color:#1f6f3a;color:#c6f6d5}
+.banner pre{white-space:pre-wrap;margin:6px 0 0;font:12px var(--mono)}
+.bar-row{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+.summary{display:flex;flex-wrap:wrap;gap:6px 18px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:12px;font:12px var(--mono)}
+.summary span b{color:var(--dim);font-weight:500;margin-right:6px}
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:12px 0}
+.kv > div{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.kv .k{font:11px var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+.kv .v{font:600 20px var(--mono);margin-top:4px}
+.sectitle{font:600 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:14px 0 6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.sectitle span:last-child{text-transform:none;letter-spacing:0;font-weight:400;color:var(--faint)}
+.tablewrap{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+table{width:100%;border-collapse:collapse;font:12px var(--mono)}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left}
+tr:last-child td{border-bottom:0}
+th{color:var(--dim);font-weight:500}
+.seedtab th.grp{text-align:center;border-bottom:1px solid var(--line2);color:var(--text)}
+.seedtab td.num{text-align:right;font-variant-numeric:tabular-nums}
+.seedtab .sep{border-left:1px solid var(--line2)}
+.role{font:600 10px var(--mono);letter-spacing:.06em;text-transform:uppercase;padding:1px 6px;border-radius:8px}
+.role.dev{background:#1c2433;color:var(--accent2)} .role.grader{background:#12302c;color:var(--accent)}
+.seedtab tr.mean td{border-top:1px solid var(--line2);color:var(--dim)}
+.tall{height:max(420px, calc(100vh - var(--top) - 190px))}
+.progress{height:16px;background:#0a0d11;border:1px solid var(--line2);border-radius:8px;overflow:hidden;margin:4px 0}
+.progress>div{height:100%;background:linear-gradient(90deg,#1f6f67,var(--accent));transition:width .6s}
+.pmeta{display:flex;justify-content:space-between;gap:8px;font:12px var(--mono);color:var(--dim);flex-wrap:wrap}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.ev{margin:0 0 8px;padding:6px 8px;border-left:2px solid var(--line2);background:#0a0d11;border-radius:0 6px 6px 0}
+.ev .h{font:600 11px var(--mono);color:var(--dim);margin-bottom:2px}
+.ev.reasoning{border-color:#8b6cf6} .ev.reasoning .h{color:#b39dfb}
+.ev.message{border-color:var(--accent)} .ev.message .h{color:var(--accent)}
+.ev.tool_call{border-color:var(--accent2)} .ev.tool_call .h{color:var(--accent2)}
+.ev.tool_result{border-color:#334155} .ev.tool_result.err{border-color:var(--fail)}
+.ev pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.45 var(--mono);color:#c3ccd6;max-height:260px;overflow:auto}
+.empty{color:var(--faint);font:12px var(--mono);padding:24px;text-align:center}
+.slocard{background:var(--panel);border:1px solid #1f6f67;border-radius:10px;padding:12px 14px;margin-top:14px}
+.slocard.done{border-color:var(--line)}
+.slocard h3{margin:0 0 4px;font:600 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.loadpick{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 4px}
+.loadpick label{margin:0;cursor:pointer;border:1px solid var(--line2);border-radius:8px;padding:8px 12px;font:12px var(--mono);color:var(--dim);background:#0a0d11}
+.loadpick label b{display:block;font:600 15px var(--mono);color:var(--text)}
+.loadpick input{display:none}
+.loadpick label:has(input:checked){border-color:var(--accent);background:#0f3d39;color:#bff5ee}
+.loadpick label.bad b{color:var(--fail)}
+.seedtab tr.group td{background:var(--panel2);color:var(--dim);font-weight:600;border-top:1px solid var(--line2)}
+.seedtab tr.group.chosen td{color:var(--accent)}
+.slogrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin:8px 0}
+.slogrid .lim{display:flex;align-items:center;gap:8px}
+.slogrid .lim span{font:13px var(--mono);white-space:nowrap}
+.slogrid .lim input{max-width:130px}
+
+/* ------------------------------------------------ the design manager's board (optimize) */
+#dm{margin-top:14px}
+.dmhead{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:12px;align-items:stretch}
+.dmnow{background:var(--panel);border:1px solid #1f6f67;border-radius:10px;padding:10px 14px;font:12px/1.5 var(--mono)}
+.dmnow .lab{font:600 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent);margin-right:8px}
+.dmnow .lab .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-right:6px;box-shadow:0 0 0 3px #4fd1c533}
+.dmnow .tx{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.dmnow .nx{color:var(--dim);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dmnow .nx b{color:var(--text);font-weight:500}
+.dmkpi{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.dmkpi > div{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.dmkpi .k{font:10.5px var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
+.dmkpi .v{font:600 19px var(--mono);margin-top:2px}
+.dmkpi .v small{font:12px var(--mono);color:var(--dim);font-weight:400}
+.dmchart{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 10px 4px;margin-top:12px}
+.dmchart svg{width:100%;height:auto;display:block}
+.dmchart text{font-family:var(--mono)}
+.dmlegend{display:flex;gap:16px;flex-wrap:wrap;font:11px var(--mono);color:var(--dim);padding:2px 4px 6px}
+.dmlegend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+.dmstack{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:10px 0 2px;font:12px var(--mono)}
+.dmstack .lab{font:600 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin-right:4px}
+.dmstack .blk{border:1px solid var(--line2);border-radius:6px;padding:3px 8px;background:#0a0d11}
+.dmstack .blk b{font-weight:600}
+.dmstack .arr{color:var(--faint)}
+.dmcols{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:12px;align-items:start}
+.dmtab td,.dmtab th{padding:6px 9px;vertical-align:top}
+.dmtab td.t{font-family:var(--sans);font-size:12.5px;color:var(--text);line-height:1.35}
+.dmtab td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.fld{font:600 10px var(--mono);letter-spacing:.04em;text-transform:uppercase;padding:1px 6px;border-radius:8px;white-space:nowrap;border:1px solid}
+.fld.kernel{color:#9db8ff;border-color:#2e4271;background:#121a2d}
+.fld.cache{color:#d3a8ff;border-color:#4b2f6e;background:#1a1226}
+.fld.model-specific{color:#f7a8d1;border-color:#6b2f4f;background:#24111b}
+.fld.scheduler{color:#f2c46d;border-color:#6b5320;background:#221a0b}
+.fld.speculative-decoding{color:#7ee0b5;border-color:#1f6b4c;background:#0d2219}
+.fld.host-path,.fld.configuration{color:#a9b4c2;border-color:#36414f;background:#121820}
+.stp{font:600 10px var(--mono);text-transform:uppercase;letter-spacing:.05em;padding:1px 7px;border-radius:8px;white-space:nowrap}
+.stp.shipped{background:#0f3d39;color:#9ff0e5}
+.stp.completed{background:#16241b;color:#8fd19e}
+.stp.open{background:#2c2410;color:#f2c46d}
+.stp.active{background:#13233d;color:#8fb6ff}
+.stp.dropped{background:#1b1f26;color:var(--faint)}
+.gainp{color:var(--ok)} .gainn{color:var(--fail)}
+.offer{background:var(--panel);border:1px solid var(--line);border-left:3px solid #e8954a;border-radius:8px;padding:7px 10px;margin-bottom:7px}
+.offer.taken{border-left-color:var(--accent)}
+.offer.evicted{border-left-color:var(--line2);opacity:.55}
+.offer.evicted .oh b{color:var(--dim)}
+.offer .oh{display:flex;gap:8px;align-items:center;font:11px var(--mono);color:var(--dim)}
+.offer .oh b{color:#f0b37a;font-weight:600}
+.offer.taken .oh b{color:var(--accent)}
+.offer .oh .sp{flex:1}
+.offer .ot{font:12.5px/1.35 var(--sans);color:var(--text);margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+
+@media (max-width:1300px){ .split{grid-template-columns:1fr} .dmhead,.dmcols{grid-template-columns:1fr} }
+@media (max-width:1180px){
+  .configure,.review{grid-template-columns:1fr}
+  .review .panel{position:static;height:auto}
+  .panel{position:static;height:auto}
+  .panel .checks{max-height:420px} .panel .term{height:320px;flex:none}
+}
+@media (max-width:760px){
+  :root{--top:150px}
+  header{padding:10px 16px} main{padding:12px 16px}
+  .cards{grid-template-columns:1fr}
+  .row3{grid-template-columns:1fr 1fr}
+  .step{padding:8px 10px;gap:8px} .step .n{font-size:16px} .step .s{display:none}
+  .checks li{grid-template-columns:18px 1fr} .checks .d{grid-column:2}
+}
+</style>
+</head>
+<body>
+<div class="top">
+  <header>
+    <div class="brand">serving<b>::</b>console</div>
+    <div class="eid" id="eid">—</div>
+    <div class="sp"></div>
+    <button id="newBtn" title="Start over with an empty engagement">New engagement</button>
+  </header>
+  <nav class="stepper">
+    <div class="step" data-stage="validate"><div class="n">01</div><div><div class="t">Configure &amp; validate</div><div class="s" id="s-validate">pending</div></div></div>
+    <div class="step" data-stage="reference"><div class="n">02</div><div><div class="t">Reference</div><div class="s" id="s-reference">pending</div></div></div>
+    <div class="step" data-stage="optimize"><div class="n">03</div><div><div class="t">Optimize</div><div class="s" id="s-optimize">pending</div></div></div>
+    <div class="step" data-stage="acceptance"><div class="n">04</div><div><div class="t">Acceptance</div><div class="s" id="s-acceptance">pending</div></div></div>
+  </nav>
+  <div class="gpubar" id="gpubar"><span class="gl">local GPUs</span><span class="gsum" id="gpuSum">…</span><div class="gtiles" id="gpuTiles"></div><span class="gage" id="gpuAge"></span></div>
+</div>
+
+<main>
+  <!-- =============================================================== 01 configure & validate: a wizard -->
+  <section class="stage" id="p-validate">
+    <nav class="wizard" id="wizard"></nav>
+    <form id="cfg" autocomplete="off" onsubmit="return false">
+      <fieldset class="wpage" data-page="1">
+        <div class="card">
+          <h3>1 · Workload</h3>
+          <p class="lead">The traffic your server must serve, and the tests it must keep passing. Pick ready-made ones, or give your own Hugging Face repos.</p>
+          <label>Traffic (pick one)</label>
+          <div class="catalog" id="trafficCat"></div>
+          <label>… or your own traffic repo</label>
+          <input name="traffic" placeholder="org/my-traffic" data-req="a traffic">
+          <label>Tests (pick any)</label>
+          <div class="catalog" id="testCat"></div>
+          <label>Your own test repos</label>
+          <div id="tests"></div>
+          <button type="button" class="link" id="addTest">+ add a test repo</button>
+          <label>Hugging Face token <span class="held" id="hfHeld"></span></label>
+          <input name="hf_token" type="password" placeholder="hf_… (private or gated repos only)">
+          <div class="hint">Held in the console's memory only.</div>
+        </div>
+      </fieldset>
+      <fieldset class="wpage" data-page="2">
+        <div class="card">
+          <h3>2 · Model &amp; reference</h3>
+          <p class="lead">The model you serve and the SGLang command you run today. The reference is that command on the latest SGLang release.</p>
+          <label>Model repo (Hugging Face)</label>
+          <input name="model" placeholder="Qwen/Qwen3.5-9B" data-req="a model repo">
+          <label>Launch command</label>
+          <textarea name="launch" rows="5" placeholder="sglang serve --model-path Qwen/Qwen3.5-9B --mem-fraction-static 0.85 ..." data-req="the launch command"></textarea>
+          <div class="hint">--model-path, --host and --port are fixed by the contract.</div>
+        </div>
+      </fieldset>
+      <fieldset class="wpage" data-page="3">
+        <div class="card">
+          <h3>3 · Hardware</h3>
+          <p class="lead">Where the reference and the agent run.</p>
+          <div class="seg">
+            <label><input type="radio" name="backend" value="local" checked>local GPUs</label>
+            <label><input type="radio" name="backend" value="modal">Modal</label>
+            <label><input type="radio" name="backend" value="daytona">Daytona</label>
+          </div>
+          <div class="row">
+            <div><label>GPU type</label><select name="gpu_type"></select></div>
+            <div><label>Count</label><input name="gpus" type="number" min="1" max="8" placeholder="1"></div>
+          </div>
+          <div class="hint" id="gpuHint"></div>
+          <div class="sub" id="modalCreds" style="display:none">
+            <div class="who" id="modalWho">Modal account: your token</div>
+            <div class="row" id="modalFields">
+              <div><label>Modal token ID <span class="held" id="modalHeld"></span></label><input name="modal_token_id" placeholder="ak-…"></div>
+              <div><label>Modal token secret</label><input name="modal_token_secret" type="password" placeholder="as-…"></div>
+            </div>
+            <div class="hint">Required for Modal: runs bill to your Modal workspace, never to this host's. The token is held in the console's memory only and never written to this host. Blank fields keep the token already held.</div>
+          </div>
+          <div class="sub" id="daytonaCreds" style="display:none">
+            <div class="who" id="daytonaWho">Daytona account: your API key</div>
+            <div><label>Daytona API key <span class="held" id="daytonaHeld"></span></label><input name="daytona_api_key" type="password" placeholder="dtn_…"></div>
+            <div><label><input type="checkbox" name="spot"> Spot GPUs for the agent's phase</label></div>
+            <div class="hint">Cheaper, preemptible: Daytona may take the GPU back at any moment, without warning. The run saves its state every 2 minutes and resumes on a new GPU from the last save; the reference and acceptance always run on-demand, so an eviction never touches a measurement.</div>
+            <div class="hint">Required for Daytona: sandboxes bill to your Daytona organization, never to this host's. Held in the console's memory only, never written to this host; a blank field keeps the key already held. The task image is built on Daytona as a single layer the first time (Daytona's GPU sandboxes refuse images of more than 70 layers) and cached there for 24 h.</div>
+          </div>
+        </div>
+      </fieldset>
+      <fieldset class="wpage" data-page="4">
+        <div class="card">
+          <h3>4 · Economics &amp; load</h3>
+          <p class="lead">What a token earns, and the load the reference is measured from.</p>
+          <div class="row3">
+            <div><label>$/M input</label><input name="p_in" type="number" step="any" placeholder="e.g. 0.15" data-req="the input price"></div>
+            <div><label>$/M cached</label><input name="p_cached" type="number" step="any" placeholder="= input"></div>
+            <div><label>$/M output</label><input name="p_out" type="number" step="any" placeholder="e.g. 0.60" data-req="the output price"></div>
+          </div>
+          <div class="row">
+            <div><label>Load to sweep from (×1 ×1.5 ×2 ×4)</label><input name="load" type="number" step="any" placeholder="traffic default"></div>
+            <div><label>Window (s)</label><input name="duration" type="number" step="any" placeholder="traffic default"></div>
+          </div>
+          <div class="row">
+            <div><label>Grader seeds (held out)</label><input name="seeds" placeholder="20260915"></div>
+            <div><label>Dev seeds (measured too)</label><input name="dev_seeds" placeholder="traffic's own"></div>
+          </div>
+          <div class="hint">The reference is measured at this load and at 1.5×, 2× and 4× of it. You then choose the operating load and the SLO together, from what it measured.</div>
+        </div>
+      </fieldset>
+      <fieldset class="wpage" data-page="5">
+        <div class="card">
+          <h3>5 · Agent</h3>
+          <p class="lead">SSD (`s800-ssd`), the model behind it, and how long it works.</p>
+          <div class="row">
+            <div><label>Agent</label><input value="s800-ssd" data-fixed disabled></div>
+            <div><label>Provider</label><select name="provider"></select></div>
+          </div>
+          <div class="row">
+            <div><label>Model behind SSD</label><input name="agent_model" placeholder="provider default"></div>
+            <div><label>Effort</label><select name="effort"></select></div>
+          </div>
+          <div class="row">
+            <div><label>API key <span class="held" id="keyHeld"></span></label><input name="api_key" type="password" placeholder="held in memory only"></div>
+            <div><label>Time budget (hours)</label><input name="hours" type="number" step="any" min="0.25" max="24" placeholder="e.g. 12" data-req="the time budget"></div>
+          </div>
+        </div>
+      </fieldset>
+      <fieldset class="wpage" data-page="6">
+        <div class="review">
+          <div class="card">
+            <h3>6 · Review</h3>
+            <p class="lead">Everything you entered. Go back to any page to change it; nothing runs until the reference.</p>
+            <div id="reviewList"></div>
+          </div>
+          <aside class="panel">
+            <div class="head">
+              <button class="primary" type="button" id="validateBtn">Validate configuration</button>
+              <span class="hint">Checks every input. Nothing runs on a GPU.</span>
+            </div>
+            <div id="validateBanner"></div>
+            <ul class="checks" id="checks"><li><span></span><span class="l">—</span><span class="d">not validated yet</span></li></ul>
+            <div class="term" id="t-validate"></div>
+          </aside>
+        </div>
+      </fieldset>
+    </form>
+    <div class="wnav">
+      <button type="button" id="wBack">← Back</button>
+      <span class="hint" id="wMsg"></span>
+      <button type="button" class="primary" id="wNext">Next →</button>
+    </div>
+  </section>
+
+  <!-- =============================================================== 02 reference -->
+  <section class="stage" id="p-reference">
+    <div class="summary" id="sum-reference"></div>
+    <div class="bar-row">
+      <button class="primary" id="referenceBtn">Measure the reference</button>
+      <button class="danger" id="referenceStop">Stop</button>
+      <span class="hint" id="refStep"></span>
+    </div>
+    <div class="progress"><div id="refBar" style="width:0%"></div></div>
+    <div class="pmeta"><span id="rPct">0% / 100%</span><span id="rPhase">—</span><span id="rTime">—</span></div>
+    <div id="refBanner" style="margin-top:12px"></div>
+    <div class="kv" id="refKv"></div>
+    <div id="refSeeds"></div>
+    <div id="sloStep"></div>
+    <div id="refTests"></div>
+    <div class="sectitle"><span>log</span><span></span></div>
+    <div class="term tall" id="t-reference"></div>
+  </section>
+
+  <!-- =============================================================== 03 optimize -->
+  <section class="stage" id="p-optimize">
+    <div class="summary" id="sum-optimize"></div>
+    <div class="bar-row">
+      <button class="primary" id="optimizeBtn">Start optimizing</button>
+      <button class="danger" id="optimizeStop">Stop</button>
+      <span class="hint" id="optInfo"></span>
+    </div>
+    <div class="progress"><div id="bar" style="width:0%"></div></div>
+    <div class="pmeta"><span id="pPct">0% / 100%</span><span id="pPhase">—</span><span id="pTime">—</span></div>
+    <div id="optBanner" style="margin-top:12px"></div>
+    <div id="dm"></div>
+    <div class="split" style="margin-top:14px">
+      <div>
+        <div class="sectitle" style="margin-top:0"><span>agent</span><span id="agentCounts"></span></div>
+        <div class="term tall" id="agent"><div class="empty">the agent's reasoning, messages and tool calls stream here</div></div>
+      </div>
+      <div>
+        <div class="sectitle" style="margin-top:0"><span>runner</span><span><a id="inspect" href="#" target="_blank" style="display:none">transcript inspector ↗</a></span></div>
+        <div class="term tall" id="t-optimize"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =============================================================== 04 acceptance -->
+  <section class="stage" id="p-acceptance">
+    <div class="summary" id="sum-acceptance"></div>
+    <div class="bar-row">
+      <button class="danger" id="acceptanceStop">Stop</button>
+      <span class="hint" id="accInfo">starts by itself when the agent stops: a fresh server from the delivered serve.sh, the traffic on the held-out grader seeds, every test, then the dev seeds as a report</span>
+    </div>
+    <div class="progress"><div id="accBar" style="width:0%"></div></div>
+    <div class="pmeta"><span id="aPct">0% / 100%</span><span id="aPhase">—</span><span id="aTime">—</span></div>
+    <div id="accBanner" style="margin-top:12px"></div>
+    <div id="accTests"></div>
+    <div id="optSeeds"></div>
+    <div class="sectitle"><span>acceptance log</span><span></span></div>
+    <div class="term tall" id="t-acceptance"></div>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+const STAGES = ["validate", "reference", "optimize", "acceptance"];
+let sawAcceptance = false;
+let META = null, STATE = null, active = "validate", streams = {}, agentNext = 0, agentTimer = null, progTimer = null, stateTimer = null;
+
+async function api(path, body){
+  const r = await fetch(path, body === undefined ? {} : {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body)});
+  const d = await r.json();
+  if(!r.ok) throw new Error(d.error || r.statusText);
+  return d;
+}
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function fmtDur(s){ s = Math.max(0, Math.round(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h ? `${h}h ${String(m).padStart(2,"0")}m` : `${m}m ${String(s%60).padStart(2,"0")}s`; }
+
+// ------------------------------------------------------------------ the form
+function addTest(v = ""){
+  const d = document.createElement("div"); d.className = "testrow";
+  d.innerHTML = `<input class="testrepo" placeholder="org/my-test" value="${esc(v)}"><button type="button" title="remove">×</button>`;
+  d.querySelector("button").onclick = () => { d.remove(); if(!$$(".testrepo").length) addTest(); };
+  $("#tests").appendChild(d);
+}
+$("#addTest").onclick = () => addTest();
+
+// ------------------------------------------------------------------ the catalog of ready-made traffic and tests
+let pickedTests = new Set();
+function renderCatalog(){
+  const cat = META.catalog || {traffic: [], tests: []}, f = $("#cfg"), locked = !editable();
+  const cur = f.traffic.value.trim();
+  $("#trafficCat").innerHTML = cat.traffic.map(t => `<button type="button" class="item ${t.repo === cur ? "on" : ""}" data-repo="${esc(t.repo)}" ${locked ? "disabled" : ""}>
+      <b>${esc(t.title)}</b><span>${esc(t.summary)}</span><code>${esc(t.repo)} · load: ${esc(t.knob)}</code></button>`).join("");
+  $("#testCat").innerHTML = cat.tests.map(t => `<button type="button" class="item ${pickedTests.has(t.repo) ? "on" : ""}" data-repo="${esc(t.repo)}" ${locked ? "disabled" : ""}>
+      <b>${esc(t.title)}</b><span>${esc(t.summary)}</span><code>${esc(t.repo)}</code><em class="ok">${t.gates === "derived" ? `gates derived at the reference (${t.reference_runs} run${t.reference_runs > 1 ? "s" : ""})` : "fixed gates, any model"}</em></button>`).join("");
+  $$("#trafficCat .item").forEach(b => b.onclick = () => { f.traffic.value = b.dataset.repo; f.traffic.dispatchEvent(new Event("input", {bubbles: true})); renderCatalog(); });
+  $$("#testCat .item").forEach(b => b.onclick = () => {
+    pickedTests.has(b.dataset.repo) ? pickedTests.delete(b.dataset.repo) : pickedTests.add(b.dataset.repo);
+    $("#cfg").dispatchEvent(new Event("input", {bubbles: true})); renderCatalog();
+  });
+}
+function allTests(){ return [...pickedTests, ...$$(".testrepo").map(i => i.value.trim()).filter(Boolean)]; }
+
+function modalWho(){
+  const held = STATE?.secrets?.modal_token;
+  $("#modalWho").innerHTML = held ? `Account: <span class="st-ok">your token (held in memory)</span>` : `Account: your token, checked against Modal when you validate.`;
+}
+function gpuOptions(){
+  const f = $("#cfg"), sel = f.gpu_type, cur = sel.value;
+  sel.innerHTML = "";
+  const modal = f.backend.value === "modal", daytona = f.backend.value === "daytona";
+  if(daytona){
+    META.daytona_gpus.forEach(g => sel.add(new Option(g, g)));
+    $("#gpuHint").textContent = "Daytona GPU types (one sandbox per engagement at a time, as many GPUs as you ask for).";
+  } else if(!modal){
+    const inv = META.local.gpus || [];
+    inv.forEach(g => sel.add(new Option(`${g.name} (${g.free}/${g.total} free)`, g.name)));
+    $("#gpuHint").textContent = inv.length ? "This host's GPUs, by nvidia-smi." : (META.local.error || "no GPUs found on this host");
+  } else {
+    META.modal_gpus.forEach(g => sel.add(new Option(g, g)));
+    $("#gpuHint").textContent = "Modal GPU types.";
+  }
+  $("#modalCreds").style.display = modal ? "" : "none";
+  $("#daytonaCreds").style.display = daytona ? "" : "none";
+  $("#daytonaWho").innerHTML = STATE?.secrets?.daytona_key ? `Account: <span class="st-ok">your API key (held in memory)</span>` : "Account: your API key, checked against Daytona when you validate.";
+  modalWho();
+  if([...sel.options].some(o => o.value === cur)) sel.value = cur;
+}
+$$("input[name=backend]").forEach(r => r.onchange = gpuOptions);
+$("#cfg").addEventListener("input", e => {
+  e.target.classList?.remove("fielderr");
+  if(e.target.name === "traffic" && META) renderCatalog();
+  if(STATE?.stages.validate.status === "ok" && editable() && !dirty){ dirty = true; render(); }
+  else if(page === PAGES.length) renderReview();
+});
+$("#cfg").addEventListener("change", () => { if(STATE?.stages.validate.status === "ok" && editable() && !dirty){ dirty = true; render(); } });
+
+function readForm(){
+  const f = $("#cfg"), num = v => v === "" ? null : Number(v), modal = f.backend.value === "modal";
+  return {
+    config: {
+      traffic: {repo: f.traffic.value.trim()},
+      tests: [...new Set(allTests())].map(repo => ({repo})),
+      model: {repo: f.model.value.trim()},
+      launch_command: f.launch.value.trim(),
+      hardware: {backend: f.backend.value, gpu_type: f.gpu_type.value, gpus: num(f.gpus.value),
+                 spot: f.backend.value === "daytona" && f.spot.checked},
+      prices: {input: num(f.p_in.value), cached_input: num(f.p_cached.value), output: num(f.p_out.value)},
+      load: num(f.load.value), duration_s: num(f.duration.value),
+      grader_seeds: f.seeds.value.split(/[\s,]+/).filter(Boolean).map(Number),
+      dev_seeds: f.dev_seeds.value.split(/[\s,]+/).filter(Boolean).map(Number),
+      hours: num(f.hours.value),
+      agent: {name: "s800-ssd", provider: f.provider.value, model: f.agent_model.value.trim(), effort: f.effort.value},
+    },
+    secrets: {hf_token: f.hf_token.value, api_key: f.api_key.value,
+              modal_token_id: modal ? f.modal_token_id.value.trim() : "",
+              modal_token_secret: modal ? f.modal_token_secret.value.trim() : "",
+              daytona_api_key: f.backend.value === "daytona" ? f.daytona_api_key.value.trim() : ""},
+  };
+}
+function fillForm(c){
+  if(!c) return;
+  const f = $("#cfg"), set = (n, v) => { if(v !== undefined && v !== null) f[n].value = v; };
+  set("traffic", c.traffic?.repo); set("model", c.model?.repo); set("launch", c.launch_command);
+  const known = new Set((META.catalog?.tests || []).map(t => t.repo));
+  pickedTests = new Set((c.tests || []).map(t => t.repo).filter(r => known.has(r)));
+  const own = (c.tests || []).map(t => t.repo).filter(r => !known.has(r));
+  $("#tests").innerHTML = ""; (own.length ? own : [""]).forEach(r => addTest(r));
+  renderCatalog();
+  if(c.hardware){ $$("input[name=backend]").forEach(r => r.checked = r.value === c.hardware.backend); gpuOptions(); set("gpu_type", c.hardware.gpu_type); set("gpus", c.hardware.gpus); f.spot.checked = !!c.hardware.spot; }
+  set("p_in", c.prices?.input); set("p_cached", c.prices?.cached_input); set("p_out", c.prices?.output);
+  set("load", c.load); set("duration", c.duration_s);
+  if(c.grader_seeds) f.seeds.value = c.grader_seeds.join(", ");
+  if(c.dev_seeds) f.dev_seeds.value = c.dev_seeds.join(", ");
+  set("hours", c.hours); set("provider", c.agent?.provider); set("effort", c.agent?.effort); set("agent_model", c.agent?.model);
+  f.agent_model.placeholder = META.providers[f.provider.value]?.default_model || "";
+}
+function lockForm(locked){ $$("#cfg input, #cfg select, #cfg textarea, #cfg button").forEach(e => { if(!e.hasAttribute("data-fixed") && e.id !== "validateBtn") e.disabled = locked; }); }
+
+// ------------------------------------------------------------------ the configuration wizard
+const PAGES = ["Workload", "Model & reference", "Hardware", "Economics & load", "Agent", "Review & validate"];
+let page = 1, visited = 1, dirty = false;
+// The configuration can change until the reference starts; after that it is what the reference measured.
+function editable(){
+  const stg = STATE.stages, busy = STAGES.some(s => stg[s].running);
+  return !busy && ["pending", "fail", "interrupted", "stopped"].includes(stg.reference.status) && stg.optimize.status === "pending";
+}
+function required(n){
+  const box = $(`.wpage[data-page="${n}"]`), f = $("#cfg"), miss = [];
+  box.querySelectorAll(".fielderr").forEach(e => e.classList.remove("fielderr"));
+  box.querySelectorAll("[data-req]").forEach(e => { if(!e.value.trim()){ miss.push(e.dataset.req); e.classList.add("fielderr"); } });
+  if(n === 1 && !allTests().length){ miss.push("at least one test"); $$(".testrepo").forEach(i => i.classList.add("fielderr")); }
+  if(n === 3 && f.backend.value === "modal" && !STATE.secrets.modal_token
+     && !(f.modal_token_id.value.trim() && f.modal_token_secret.value.trim())) miss.push("your Modal token ID and secret");
+  if(n === 3 && f.backend.value === "daytona" && !STATE.secrets.daytona_key && !f.daytona_api_key.value.trim()) miss.push("your Daytona API key");
+  if(n === 5 && !STATE.secrets.api_key && !f.api_key.value.trim()){ miss.push("the API key"); f.api_key.classList.add("fielderr"); }
+  return miss;
+}
+function goPage(n){
+  if(n > page && editable()){
+    for(let i = page; i < n; i++){ const miss = required(i); if(miss.length){ page = i; $("#wMsg").innerHTML = `<span class="st-fail">Missing: ${esc(miss.join(", "))}</span>`; renderWizard(); return; } }
+  }
+  page = Math.max(1, Math.min(PAGES.length, n)); visited = Math.max(visited, page); $("#wMsg").textContent = "";
+  renderWizard(); window.scrollTo(0, 0);
+}
+function renderWizard(){
+  $("#wizard").innerHTML = PAGES.map((t, i) => `<button type="button" class="${i + 1 === page ? "on" : ""} ${i + 1 < visited || (i + 1 <= visited && i + 1 !== page) ? "done" : ""}" data-p="${i + 1}" ${i + 1 > visited ? "disabled" : ""}>${i + 1} ${esc(t)}</button>`).join("");
+  $$("#wizard button").forEach(b => b.onclick = () => goPage(Number(b.dataset.p)));
+  $$(".wpage").forEach(f => f.classList.toggle("show", Number(f.dataset.page) === page));
+  if(page === 1 && META) renderCatalog();
+  $("#wBack").disabled = page === 1;
+  $(".wnav").style.maxWidth = page === PAGES.length ? "none" : "";
+  const v = STATE.stages.validate, ready = v.status === "ok" && !dirty;
+  if(page < PAGES.length){ $("#wNext").style.display = ""; $("#wNext").textContent = page === PAGES.length - 1 ? "Review →" : "Next →"; $("#wNext").onclick = () => goPage(page + 1); }
+  else if(ready && STATE.stages.reference.status === "pending"){ $("#wNext").style.display = ""; $("#wNext").textContent = "Continue to the reference →"; $("#wNext").onclick = () => go("reference"); }
+  else $("#wNext").style.display = "none";
+  if(page === PAGES.length) renderReview();
+}
+function renderReview(){
+  const b = readForm(), c = b.config, f = $("#cfg"), sec = STATE.secrets;
+  const dash = x => (x === null || x === undefined || x === "" || (Array.isArray(x) && !x.length)) ? `<span class="miss">—</span>` : esc(x);
+  const key = (given, held) => given ? "given" : held ? "held" : `<span class="miss">none</span>`;
+  const grp = (n, t) => `<div class="grp"><span>${n} · ${esc(t)}</span>${editable() ? `<a href="#" onclick="goPage(${n});return false">edit</a>` : ""}</div>`;
+  const hw = c.hardware;
+  $("#reviewList").innerHTML = `<dl class="rv">
+    ${grp(1, "Workload")}<dt>traffic</dt><dd>${dash(c.traffic.repo)}</dd><dt>tests</dt><dd>${dash(c.tests.map(t => t.repo).join(", "))}</dd>
+      <dt>HF token</dt><dd>${key(b.secrets.hf_token, sec.hf_token)}</dd>
+    ${grp(2, "Model & reference")}<dt>model</dt><dd>${dash(c.model.repo)}</dd><dt>command</dt><dd>${dash(c.launch_command)}</dd>
+    ${grp(3, "Hardware")}<dt>GPUs</dt><dd>${dash(`${hw.gpus || 1} × ${hw.gpu_type || "?"}`)} · ${hw.backend}${hw.spot ? " · agent on spot" : ""}</dd>
+      ${hw.backend === "modal" ? `<dt>Modal account</dt><dd>${"your token: " + key(b.secrets.modal_token_id, sec.modal_token)}</dd>` : ""}
+      ${hw.backend === "daytona" ? `<dt>Daytona account</dt><dd>${"your API key: " + key(b.secrets.daytona_api_key, sec.daytona_key)}</dd>` : ""}
+    ${grp(4, "Economics & load")}<dt>prices $/M</dt><dd>${dash(c.prices.input)} in · ${c.prices.cached_input ?? "= input"} cached · ${dash(c.prices.output)} out</dd>
+      <dt>load</dt><dd>${c.load ?? "traffic default"}, swept ×1 ×1.5 ×2 ×4</dd><dt>window</dt><dd>${c.duration_s ?? "traffic default"}${c.duration_s ? " s" : ""}</dd>
+      <dt>seeds</dt><dd>grader ${c.grader_seeds.join(", ") || "20260915 (default)"} · dev ${c.dev_seeds.join(", ") || "the traffic's own"}</dd>
+    ${grp(5, "Agent")}<dt>agent</dt><dd>${esc(c.agent.name || "s800-ssd")} · ${esc(META.providers[c.agent.provider]?.label || c.agent.provider)} · ${dash(c.agent.model || META.providers[c.agent.provider]?.default_model)} · effort ${c.agent.effort}</dd>
+      <dt>API key</dt><dd>${key(b.secrets.api_key, sec.api_key)}</dd><dt>budget</dt><dd>${c.hours != null ? c.hours + " h" : dash(null)}</dd>
+  </dl>`;
+}
+
+// ------------------------------------------------------------------ terminals
+function termLine(el, line){
+  const d = document.createElement("div");
+  let h = esc(line).replace(/^\[(\w+) ([\d:]+)\]/, '<span class="ts">[$1 $2]</span>');
+  if(/ ✓ /.test(line)) h = `<span class="ok">${h}</span>`;
+  else if(/ ✗ |FAILED|Traceback|did not start/.test(line)) h = `<span class="fail">${h}</span>`;
+  else if(/ ! |WARNING/.test(line)) h = `<span class="warn">${h}</span>`;
+  else h = h.replace(/(tool \w+:)/, '<span class="hi">$1</span>');
+  d.innerHTML = h;
+  const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
+  el.appendChild(d);
+  while(el.childNodes.length > 4000) el.removeChild(el.firstChild);
+  if(stick) el.scrollTop = el.scrollHeight;
+}
+function follow(stage){
+  if(streams[stage]) streams[stage].close();
+  const el = $("#t-" + stage); el.innerHTML = "";
+  const es = new EventSource(`/api/events?stage=${stage}`);
+  es.addEventListener("line", e => termLine(el, JSON.parse(e.data).line));
+  es.addEventListener("done", () => { es.close(); delete streams[stage]; refresh(); });
+  // A dropped stream (the console restarted, the network blinked) reconnects while the stage still runs; the log
+  // is replayed from the start, so nothing is lost or doubled (follow() clears the pane first).
+  es.onerror = () => { es.close(); delete streams[stage];
+    setTimeout(() => { if(!streams[stage] && STATE && STATE.stages[stage] && STATE.stages[stage].running) follow(stage); }, 5000); };
+  streams[stage] = es;
+}
+
+// ------------------------------------------------------------------ per-seed SLO table
+const SLO_LABEL = {ttft_s: ["TTFT", "s"], stream_tokens_per_s: ["decode", "tok/s"], tpot_s: ["TPOT", "s"]};
+function sloHead(name, r){ const [w, u] = SLO_LABEL[name] || [name, ""]; return `${w} p${r.percentile} ${"max" in r ? "≤" : "≥"} ${r.max ?? r.min} ${u}`; }
+function sloText(slo){ return Object.entries(slo || {}).map(([n, r]) => sloHead(n, r)).join(", ") || "none"; }
+function cellHtml(x, digits, sep){ const c = sep ? " sep" : "";
+  if(x == null) return `<td class="num st-pending${c}">–</td>`;
+  return `<td class="num ${x.met === false ? "st-fail" : x.met ? "st-ok" : ""}${c}">${typeof x.value === "number" ? +x.value.toFixed(digits) : "–"}</td>`; }
+const money = r => r && r.income_per_gpu_hour != null ? `$${(+r.income_per_gpu_hour).toFixed(3)}` : "–";
+function seedTable(data, compare){
+  const names = Object.keys(data.slo || {}), sides = compare ? [["reference", "ref"], ["optimized", "opt"]] : [["reference", ""]];
+  if(!data.rows.some(r => r.reference || r.optimized)) return "";
+  const span = sides.length;
+  let h = `<div class="sectitle"><span>achieved SLO, per seed</span><span>dev: seeds the agent can run · grader: held out, the grade</span></div>`
+    + `<div class="tablewrap"><table class="seedtab"><tr><th rowspan="${compare ? 2 : 1}">seed</th>`
+    + `<th class="grp sep" colspan="${span}">$/GPU-h</th>` + names.map(n => `<th class="grp sep" colspan="${span}">${esc(sloHead(n, data.slo[n]))}</th>`).join("")
+    + (names.length ? `<th class="grp sep" colspan="${span}">SLO</th>` : "") + `</tr>`;
+  if(compare) h += "<tr>" + Array(names.length + (names.length ? 2 : 1)).fill(sides.map(([, s], i) => `<th class="${i ? "" : "sep"}">${s}</th>`).join("")).join("") + "</tr>";
+  h += data.rows.map(r => {
+    let t = `<tr><td><span class="role ${r.role}">${r.role}</span> ${esc(r.seed)}</td>`;
+    t += sides.map(([k], i) => `<td class="num${i ? "" : " sep"}">${money(r[k])}</td>`).join("");
+    for(const n of names) t += sides.map(([k], i) => cellHtml(r[k]?.slo?.[n], n === "tpot_s" ? 4 : 3, !i)).join("");
+    if(names.length) t += sides.map(([k], i) => (!r[k] || r[k].slo_met == null) ? `<td class="st-pending${i ? "" : " sep"}">–</td>`
+      : `<td class="st-${r[k].slo_met ? "ok" : "fail"}${i ? "" : " sep"}">${r[k].slo_met ? "met" : "missed"}</td>`).join("");
+    return t + "</tr>";
+  }).join("");
+  const mean = k => { const g = data.rows.filter(r => r.role === "grader" && r[k]?.income_per_gpu_hour != null).map(r => +r[k].income_per_gpu_hour);
+                      return g.length ? `$${(g.reduce((a, b) => a + b, 0) / g.length).toFixed(3)}` : "–"; };
+  h += `<tr class="mean"><td>grader mean</td>` + sides.map(([k], i) => `<td class="num${i ? "" : " sep"}">${mean(k)}</td>`).join("")
+    + (names.length ? `<td colspan="${span * (names.length + 1)}" class="sep"></td>` : "") + `</tr>`;
+  return h + "</table></div>";
+}
+// The reference page's table: every seed at every swept load, grouped by load, judged against the current SLO.
+// Before an SLO exists, the table still shows what each seed measured on the traffic's SLO metrics (uncoloured):
+// those are the numbers the operating point is chosen from.
+const RAW_KEY = {ttft_s: p => [`ttft_p${p}_s`, `ttft_p${p}`], stream_tokens_per_s: p => [`stream_tps_p${p}`], tpot_s: p => [`tpot_p${p}_s`, `tpot_p${p}`]};
+function measuredOnly(d, rows){
+  const metrics = (STATE.config?.traffic || {}).slo_metrics || {};
+  const names = Object.keys(metrics);
+  const raw = (r, n) => { const ks = (RAW_KEY[n] || (() => [n]))(metrics[n].percentile); const k = ks.find(k => r.raw?.[k] != null); return k ? r.raw[k] : null; };
+  return {names, head: n => `${(SLO_LABEL[n] || [n])[0]} p${metrics[n].percentile} (${(SLO_LABEL[n] || ["", ""])[1]}, measured)`,
+          cell: (r, n) => { const v = raw(r, n); return `<td class="num sep">${v == null ? "–" : +(+v).toFixed(n === "tpot_s" ? 4 : 3)}</td>`; }};
+}
+function refTable(d){
+  const rows = d.reference_rows || [], knob = d.knob || "load";
+  if(!rows.length) return "";
+  if(!Object.keys(d.slo || {}).length){
+    const m = measuredOnly(d, rows);
+    const loads = [...new Set(rows.map(r => r.load))].sort((a, b) => a - b);
+    const info = Object.fromEntries(((STATE.stages.reference.result || {}).loads || []).map(l => [l.load, l]));
+    let h = `<div class="sectitle"><span>measured, per load and seed</span><span>dev: seeds the agent can run · grader: held out, the grade · the SLO is judged once you set it</span></div>`
+      + `<div class="tablewrap"><table class="seedtab"><tr><th>seed</th><th class="grp sep">$/GPU-h</th>` + m.names.map(n => `<th class="grp sep">${esc(m.head(n))}</th>`).join("") + `</tr>`;
+    for(const x of loads){
+      const l = info[x] || {};
+      h += `<tr class="group"><td colspan="${2 + m.names.length}">${esc(knob)} ${x}${l.specified ? " (specified)" : ""} · grader mean ${l.income_mean != null ? "$" + l.income_mean : "–"} · traffic gate <span class="st-${l.traffic_pass ? "ok" : "fail"}">${l.traffic_pass ? "pass" : "fail"}</span></td></tr>`;
+      for(const r of rows.filter(r => r.load === x))
+        h += `<tr><td><span class="role ${r.role}">${r.role}</span> ${esc(r.seed)}</td><td class="num sep">${money(r)}</td>` + m.names.map(n => m.cell(r, n)).join("") + `</tr>`;
+    }
+    return h + "</table></div>";
+  }
+  const names = Object.keys(d.slo || {});
+  const loads = [...new Set(rows.map(r => r.load))].sort((a, b) => a - b);
+  const info = Object.fromEntries(((STATE.stages.reference.result || {}).loads || []).map(l => [l.load, l]));
+  const cols = 2 + names.length + (names.length ? 1 : 0);
+  let h = `<div class="sectitle"><span>achieved SLO, per load and seed</span><span>dev: seeds the agent can run · grader: held out, the grade</span></div>`
+    + `<div class="tablewrap"><table class="seedtab"><tr><th>seed</th><th class="grp sep">$/GPU-h</th>`
+    + names.map(n => `<th class="grp sep">${esc(sloHead(n, d.slo[n]))}</th>`).join("") + (names.length ? `<th class="grp sep">SLO</th>` : "") + `</tr>`;
+  for(const x of loads){
+    const l = info[x] || {}, chosen = d.chosen_load === x;
+    h += `<tr class="group${chosen ? " chosen" : ""}"><td colspan="${cols}">${esc(knob)} ${x}${l.specified ? " (specified)" : ""}${chosen ? " · chosen operating point" : ""} · grader mean ${l.income_mean != null ? "$" + l.income_mean : "–"} · traffic gate <span class="st-${l.traffic_pass ? "ok" : "fail"}">${l.traffic_pass ? "pass" : "fail"}</span></td></tr>`;
+    for(const r of rows.filter(r => r.load === x)){
+      h += `<tr><td><span class="role ${r.role}">${r.role}</span> ${esc(r.seed)}</td><td class="num sep">${money(r)}</td>`
+        + names.map(n => cellHtml(r.slo?.[n], n === "tpot_s" ? 4 : 3, true)).join("")
+        + (names.length ? (r.slo_met == null ? `<td class="st-pending sep">–</td>` : `<td class="st-${r.slo_met ? "ok" : "fail"} sep">${r.slo_met ? "met" : "missed"}</td>`) : "") + `</tr>`;
+    }
+  }
+  return h + "</table></div>";
+}
+async function refreshSeeds(){
+  try{
+    const d = await api("/api/seeds");
+    $("#refSeeds").innerHTML = refTable(d);
+    $("#optSeeds").innerHTML = STATE.stages.optimize.run_id ? seedTable(d, true) : "";
+  }catch(_){}
+}
+
+async function refreshAcceptance(){
+  try{
+    const a = await api("/api/acceptance");
+    if(!a.tests){ $("#accTests").innerHTML = ""; return; }
+    const g = r => Object.entries(r || {}).map(([k, b]) => `${k} ${"min" in b ? "≥ " + b.min : ""}${"min" in b && "max" in b ? ", " : ""}${"max" in b ? "≤ " + b.max : ""}`).join("; ");
+    const traffic = `<tr><td>traffic</td><td class="st-${a.traffic.gate ? "ok" : "fail"}">${a.traffic.gate ? "pass" : "fail"}</td><td>completion${a.parameters ? " · " + esc(Object.entries(a.parameters).filter(([, v]) => v != null).map(([k, v]) => k + " " + v).join(", ")) : ""}</td><td>${esc(a.traffic.summary || "")}</td></tr>`;
+    const rows = Object.entries(a.tests).map(([n, t]) => `<tr><td>${esc(n)}</td><td class="st-${t.gate ? "ok" : "fail"}">${t.gate ? "pass" : "fail"}</td><td class="hint">${esc(g(t.gates))}</td><td>${esc(t.summary || "")}</td></tr>`).join("");
+    $("#accTests").innerHTML = `<div class="sectitle"><span>graded gates</span><span class="hint" style="text-transform:none;letter-spacing:0">${a.server_ready_s != null ? "server ready in " + a.server_ready_s + " s · " : ""}the tests' gates were derived at the reference</span></div><div class="tablewrap"><table><tr><th>gate</th><th>result</th><th>held to</th><th>measured</th></tr>${traffic}${rows}</table></div>`;
+  }catch(_){}
+}
+
+// ------------------------------------------------------------------ rendering
+function summary(){
+  const c = STATE.config;
+  if(!c) return `<span class="st-pending">validate a configuration first</span>`;
+  const w = c.workload, tr = c.traffic, a = c.agent, p = c.prices, hw = c.hardware;
+  const items = [["model", `${c.model.repo}@${c.model.revision.slice(0, 8)}`], ["hardware", `${hw.gpu_desc} · ${hw.backend}`],
+    ["engine", `SGLang ${c.engine.version}`], ["traffic", `${tr.name}${w.duration_s ? ` · ${w.duration_s} s window` : ""}`],
+    ["load", STATE.stages.reference.load != null ? `${tr.knob} ${STATE.stages.reference.load} (chosen)` : `${tr.knob} sweep from ${w.load}, chosen after the reference`],
+    ["seeds", `dev ${(w.dev_seeds || []).join(",")} · grader ${w.grader_seeds.join(",")}`], ["tests", c.tests.map(t => t.name).join(", ")],
+    ["SLO", Object.keys(STATE.stages.reference.slo || {}).length ? sloText(STATE.stages.reference.slo) : "chosen after the reference"], ["prices", `$${p.input} / $${p.cached_input} / $${p.output} per M`],
+    ["agent", `${a.name || "s800-ssd"} · ${a.model} · ${a.effort} · ${c.hours} h`]];
+  return items.map(([k, v]) => `<span><b>${k}</b>${esc(v)}</span>`).join("");
+}
+const STATUS = {pending:"pending", running:"running…", ok:"passed", fail:"failed", done:"done", stopped:"stopped", interrupted:"interrupted"};
+function stepLine(s){
+  const x = STATE.stages[s];
+  if(s === "acceptance" && x.running) return "grading…";
+  if(s === "reference" && x.running) return `${(+(x.progress || 0)).toFixed(0)}% · ${x.step || "running…"}`;
+  if(x.running) return "running…";
+  if(s === "validate" && x.status === "ok" && dirty) return "changed · validate again";
+  if(s === "validate" && x.checks?.length){ const bad = x.checks.filter(c => c.status === "fail").length; return `${STATUS[x.status] || x.status} · ${x.checks.length} checks${bad ? ` · ${bad} failed` : ""}`; }
+  if(s === "reference" && x.result?.income_mean != null)
+    return `${STATUS[x.status]} · ${x.slo ? `${x.result.knob || "load"} ${x.load} · $${((x.result.loads || []).find(l => l.load === x.load) || {}).income_mean ?? "–"}/GPU-h · SLO set` : x.status === "ok" ? "choose the load and SLO" : ""}`;
+  if(s === "optimize" && x.agent_finished) return "agent finished";
+  if(s === "optimize" && x.running && x.waiting_gpu) return "waiting for a GPU";
+  if(s === "acceptance" && x.reward != null) return `${STATUS[x.status]} · reward $${x.reward}/GPU-h`;
+  return STATUS[x.status] || x.status;
+}
+function render(){
+  const st = STATE, stg = st.stages;
+  $("#eid").textContent = `engagement ${st.eid}`;
+  for(const s of STAGES){
+    const el = $("#s-" + s); el.textContent = stepLine(s);
+    el.className = "s st-" + (stg[s].running ? "running" : stg[s].status);
+  }
+  $$(".step").forEach(e => e.classList.toggle("active", e.dataset.stage === active));
+  $$(".stage").forEach(e => e.classList.toggle("show", e.id === "p-" + active));
+  const busy = STAGES.some(s => stg[s].running);
+  lockForm(!editable());
+  renderWizard();
+  $("#hfHeld").textContent = st.secrets.hf_token ? "held" : "";
+  $("#keyHeld").textContent = st.secrets.api_key ? "held" : "";
+  $("#modalHeld").textContent = st.secrets.modal_token ? "held" : "";
+  $("#daytonaHeld").textContent = st.secrets.daytona_key ? "held" : "";
+  if(META) modalWho();
+  $("#sum-reference").innerHTML = $("#sum-optimize").innerHTML = $("#sum-acceptance").innerHTML = summary();
+
+  // 01
+  const v = stg.validate, checks = v.checks || [];
+  $("#validateBtn").disabled = !editable();
+  if(checks.length || v.running){
+    const icon = {ok:"✓", warn:"!", fail:"✗"};
+    $("#checks").innerHTML = checks.map(c => `<li><span class="i st-${c.status}">${icon[c.status]}</span><span class="l">${esc(c.label)}</span><span class="d">${esc(c.detail)}</span></li>`).join("")
+      + (v.running ? `<li><span class="i st-running">…</span><span class="l">checking</span><span class="d"></span></li>` : "");
+  }
+  $("#validateBanner").innerHTML = (v.status === "ok" && dirty) ? `<div class="banner fail">You changed the configuration after validating it: validate again before the reference.</div>`
+    : (v.status === "ok" && !editable()) ? `<div class="banner ok">Validated, and measured by the reference: the configuration is locked. Start a new engagement to change it.</div>`
+    : v.status === "ok" ? `<div class="banner ok">Valid: the engagement's entry is built from your inputs. Next: <a href="#" onclick="go('reference');return false">measure the reference</a>.</div>`
+    : v.status === "fail" ? `<div class="banner fail">Some checks failed. Fix them in the form and validate again.</div>` : "";
+
+  // 02
+  const r = stg.reference, res = r.result;
+  // Frozen like the configuration: a passed reference is the bar the agent is measured against, so it is never
+  // re-measured; a failed or stopped one can be, until the agent starts.
+  const refFrozen = r.status === "ok" || stg.optimize.status !== "pending";
+  $("#referenceBtn").disabled = busy || v.status !== "ok" || dirty || refFrozen;
+  const pct = r.status === "ok" ? 100 : (r.progress || 0);
+  $("#refBar").style.width = pct + "%";
+  $("#rPct").textContent = `${(+pct).toFixed(1)}% / 100%`;
+  $("#rPhase").textContent = r.running ? "measuring the stock server" : r.status === "ok" ? "done · frozen" : (STATUS[r.status] || r.status);
+  $("#rTime").textContent = r.started ? fmtDur(((r.running ? Date.now() / 1000 : (r.ended || Date.now() / 1000)) - r.started)) + " elapsed" : "—";
+  $("#referenceStop").disabled = !r.running;
+  $("#refStep").textContent = r.running ? (r.step || "") : (v.status !== "ok" ? "validate a configuration first" : dirty ? "the configuration changed: validate it again"
+    : refFrozen ? (stg.optimize.status !== "pending" ? "frozen: the agent was measured against it" : "frozen: it passed, and it is what the agent will be measured against") : "");
+  $("#refBanner").innerHTML = r.status === "ok" ? `<div class="banner ok">The reference passes every gate. This is the bar the agent's system is measured against. Next: ${r.slo ? `<a href="#" onclick="go('optimize');return false">optimize</a>` : "choose the operating load and the SLO below"}.</div>`
+    : ["fail", "interrupted", "stopped"].includes(r.status) ? `<div class="banner fail">${esc(res?.why || r.error || "the reference did not complete")}</div>` : "";
+  if(res){
+    const nt = Object.keys(res.tests || {}).length, np = Object.values(res.tests || {}).filter(t => t.gate).length;
+    const kv = [["loads swept", (res.loads || []).map(l => l.load).join(" · ") || res.load], ["income at the specified load", res.income_mean != null ? `$${res.income_mean}` : "–"],
+                ["server ready", res.server_ready_s != null ? `${res.server_ready_s} s` : "–"], ["tests", `${np} / ${nt} pass`]];
+    $("#refKv").innerHTML = kv.map(([k, x]) => `<div><div class="k">${k}</div><div class="v">${esc(x)}</div></div>`).join("");
+    const tests = Object.entries(res.tests || {}).map(([n, t]) => `<tr><td>${esc(n)}</td><td class="st-${t.gate ? "ok" : "fail"}">${t.gate ? "pass" : "fail"}</td><td>${t.gates ? t.runs + " run" + (t.runs > 1 ? "s" : "") : "fixed"}</td><td>${esc(t.summary)}${t.method ? `<div class="hint">${esc(t.method)}</div>` : ""}</td></tr>`).join("");
+    $("#refTests").innerHTML = `<div class="sectitle"><span>tests</span><span class="hint" style="text-transform:none;letter-spacing:0">gates derived from the reference's own runs; the optimized system is held to them</span></div><div class="tablewrap"><table><tr><th>test</th><th>reference</th><th>gates</th><th>result</th></tr>${tests}</table></div>`;
+  } else { $("#refKv").innerHTML = ""; $("#refTests").innerHTML = ""; }
+
+  // 03
+  const o = stg.optimize;
+  // Frozen once started: one engagement, one agent run, graded once. Another try is a new engagement.
+  const retry = ["fail", "stopped", "interrupted"].includes(o.status) && o.never_ran;
+  $("#optimizeBtn").disabled = busy || r.status !== "ok" || v.status !== "ok" || !r.slo || r.load == null || (o.status !== "pending" && !retry);
+  $("#optimizeStop").disabled = !o.running;
+  $("#optInfo").textContent = r.status !== "ok" ? "measure the reference first" : !r.slo ? "choose the load and SLO on the reference page first"
+    : retry ? "the last start never reached the agent (no GPU, or it failed before): you can start again"
+    : o.status !== "pending" && !o.running ? "frozen: this engagement's agent has run; start a new engagement to run another" : "";
+  if(o.run_id){ $("#inspect").style.display = ""; $("#inspect").href = `/transcript?run=${encodeURIComponent(o.run_id)}`; }
+
+  // 04
+  const a = stg.acceptance;
+  $("#acceptanceStop").disabled = !a.running;
+}
+// ------------------------------------------------------------------ the operating point: load + SLO (after the reference)
+let SLO = null, pickedLoad = null;
+let dmTimer = null;
+// What the customer typed, per metric, until saved: the card is redrawn by the state poll, and must not lose it.
+let sloDraft = {}, sloSig = "";
+async function refreshSlo(){
+  try{ SLO = await api("/api/slo"); }catch(_){ SLO = null; }
+  const el = $("#sloStep");
+  if(!SLO || STATE.stages.reference.status !== "ok"){ el.innerHTML = ""; return; }
+  const names = Object.keys(SLO.metrics || {}), cur = SLO.current || {}, set = cur.load != null && Object.keys(cur.slo || {}).length > 0;
+  if(pickedLoad == null) pickedLoad = cur.load ?? (SLO.loads.find(l => l.specified) || SLO.loads[0] || {}).load;
+  const sug = (SLO.suggestion || {})[String(pickedLoad)] || {};
+  const unit = n => SLO.metrics[n].unit || "", dir = n => SLO.metrics[n].direction === "max" ? "≤" : "≥";
+  const head = n => `${esc(SLO.metrics[n].label || n)} p${SLO.metrics[n].percentile} ${dir(n)}`;
+  // A field shows what was typed, else what was saved, else the suggestion at the picked load: so "Save" right
+  // away saves the suggestion, and a field nobody touched follows the load.
+  const value = n => n in sloDraft ? sloDraft[n] : (cur.slo || {})[n] ? (cur.slo[n].max ?? cur.slo[n].min) : (sug[n] ? sug[n].value : "");
+  const sig = JSON.stringify([SLO, pickedLoad, sloDraft]);
+  if(sig === sloSig && el.innerHTML) return;      // nothing changed: do not redraw under the customer's cursor
+  sloSig = sig;
+  const hint = n => sug[n] ? `suggested at ${esc(SLO.knob)} ${pickedLoad}: ${sug[n].value} ${esc(unit(n))} (worst seed ${sug[n].worst}, ${SLO.metrics[n].direction === "max" ? "×" : "÷"} ${SLO.margin})` : "";
+  const dis = SLO.editable ? "" : "disabled";
+  el.innerHTML = `<div class="slocard ${set ? "done" : ""}"><h3>${set ? "Operating point" : "Set the operating point: load and SLO"}</h3>
+    <div class="hint" style="margin:0">${set ? "What the agent is told and what every seed is judged against (the SLO is reported beside income, not gated). The reward is compared with the reference at this load."
+      : "Choose the load the reference is compared at, and your SLO. The suggestion follows the load you pick: " + SLO.margin + "× the worst seed there (dev and graded), a limit the stock server meets on every seed it was measured on. Leave a metric blank to not constrain it."}</div>
+    <div class="loadpick">${SLO.loads.map(l => `<label class="${l.traffic_pass ? "" : "bad"}"><input type="radio" name="opload" value="${l.load}" ${l.load === pickedLoad ? "checked" : ""} ${dis}><b>${esc(SLO.knob)} ${l.load}</b>$${l.income_mean ?? "–"} grader mean${l.specified ? " · specified" : ""}${l.traffic_pass ? "" : " · gate fails"}</label>`).join("")}</div>
+    <div class="slogrid">${names.map(n => `<div><label>${head(n)}</label><div class="lim"><input data-slo="${n}" type="number" step="any" value="${esc(value(n))}" placeholder="${sug[n] ? sug[n].value : ""}" ${dis}><span>${esc(unit(n))}</span></div><div class="hint">${hint(n)}</div></div>`).join("")}</div>
+    ${SLO.editable ? `<div class="bar-row" style="margin:0"><button type="button" id="sloSuggest">Use the suggestion</button><button type="button" class="primary" id="sloSave">${set ? "Update" : "Save"} the operating point</button></div>`
+      : `<div class="hint">${set ? "Locked: the agent has been told this." : ""}</div>`}</div>`;
+  if(!SLO.editable) return;
+  $$("input[name=opload]").forEach(r => r.onchange = () => { pickedLoad = Number(r.value); refreshSlo(); });
+  $$("[data-slo]").forEach(i => i.oninput = () => { sloDraft[i.dataset.slo] = i.value; sloSig = JSON.stringify([SLO, pickedLoad, sloDraft]); });
+  $("#sloSuggest").onclick = () => { sloDraft = {}; $$("[data-slo]").forEach(i => { const g = sug[i.dataset.slo]; i.value = g ? g.value : ""; }); };
+  $("#sloSave").onclick = async () => {
+    const slo = {}; $$("[data-slo]").forEach(i => { if(i.value !== "") slo[i.dataset.slo] = Number(i.value); });
+    try{ STATE = await api("/api/slo", {load: pickedLoad, slo}); sloDraft = {}; sloSig = ""; render(); refreshSeeds(); refreshSlo(); }catch(e){ alert(e.message); }
+  };
+}
+async function refresh(){
+  const next = await api("/api/state");
+  if(STATE && next.eid !== STATE.eid){ location.reload(); return; }      // the console moved to another engagement
+  const wasRunning = STATE ? STAGES.filter(s => STATE.stages[s].running) : [];
+  STATE = next; render(); refreshSeeds(); refreshSlo();
+  for(const s of STAGES)                     // a stage (re)started while this page was open: stream it
+    if(STATE.stages[s].running && !wasRunning.includes(s) && !streams[s] && (s === active)) follow(s);
+  if(STATE.stages.optimize.run_id && !progTimer) pollProgress();
+  if(STATE.stages.optimize.run_id && !dmTimer) pollDesign();
+}
+// The page always follows the console: every 3 s while a stage runs, every 10 s otherwise. It never stops -- a run
+// can start from another tab or the API -- and a failed request (the console restarting) is simply retried.
+function pollState(){
+  clearTimeout(stateTimer);
+  const tick = async () => {
+    let busy = false;
+    try{ await refresh(); busy = STAGES.some(s => STATE.stages[s].running); }catch(_){}
+    stateTimer = setTimeout(tick, busy ? 3000 : 10000);
+  };
+  stateTimer = setTimeout(tick, 3000);
+}
+function go(stage){ active = stage; render(); if(!streams[stage]) follow(stage); window.scrollTo(0, 0); }
+
+// ------------------------------------------------------------------ optimize: the bar and the agent
+async function pollProgress(){
+  clearTimeout(progTimer);
+  try{
+    const p = await api("/api/progress");
+    const agentDone = ["agent_done", "acceptance", "done"].includes(p.phase);
+    $("#bar").style.width = p.agent_percent + "%";
+    $("#pPct").textContent = `${p.agent_percent.toFixed(1)}% / 100%`;
+    $("#pPhase").textContent = agentDone ? "the agent stopped; acceptance grades what it delivered"
+      : p.phase === "waiting_gpu" ? `waiting for a GPU (${fmtDur(p.waiting_s || 0)}): ${p.waiting_for || ""} -- the agent's hour starts when one is free`
+      : p.phase === "starting" ? "building the machine"
+      : (STATE.stages.optimize.run_id ? "agent at work" : "—") + (p.resumes ? ` · resumed ${p.resumes}×` : "");
+    $("#pTime").textContent = `agent ${fmtDur(p.elapsed_s)} of ${fmtDur(p.budget_s)}`;
+    $("#optBanner").innerHTML = agentDone ? `<div class="banner ok">The agent finished. Acceptance started by itself: <a href="#" onclick="go('acceptance');return false">follow it on the acceptance page</a>.</div>` : "";
+    $("#accBar").style.width = p.acceptance_percent + "%";
+    $("#aPct").textContent = `${p.acceptance_percent.toFixed(1)}% / 100%`;
+    $("#aPhase").textContent = p.phase === "done" ? "done" : agentDone ? "grading the delivered system" : "waiting for the agent to finish";
+    $("#aTime").textContent = agentDone ? `${fmtDur(p.acceptance_s)}${p.acceptance_est_s ? " of ~" + fmtDur(p.acceptance_est_s) + " (measured at the reference)" : ""}` : (p.acceptance_est_s ? `~${fmtDur(p.acceptance_est_s)} once it starts` : "—");
+    if(agentDone && !sawAcceptance){           // follow the run onto its new page, once
+      sawAcceptance = true;
+      await refresh();
+      if(active === "optimize") go("acceptance"); else if(!streams.acceptance) follow("acceptance");
+    }
+    if(p.phase === "done"){
+      refreshSeeds(); refreshAcceptance();
+      const ref = STATE.stages.reference.result?.income_mean;
+      $("#accBanner").innerHTML = `<div class="banner ${p.reward ? "ok" : "fail"}">Reward <b>$${p.reward ?? 0}/GPU-h</b>${ref != null ? ` against the reference's $${ref}/GPU-h` : ""}.</div>`;
+      return;
+    }
+    if(STATE.stages.optimize.run_id) progTimer = setTimeout(pollProgress, 5000);
+  }catch(_){ progTimer = setTimeout(pollProgress, 10000); }
+}
+// ------------------------------------------------------------------ optimize: the design manager's board
+// What the agent is designing, what the outer loop offers, what each run earned, and what ships. From the run's own
+// record (design_board.py); refreshed while the agent works.
+const pct = (x, d = 0) => x == null ? "—" : `${x > 0 ? "+" : ""}${x.toFixed(d)}%`;
+const fcls = f => String(f || "").replace(/\s+/g, "-");
+const short = t => { const s = String(t || ""), i = s.search(/: |; | \(/); return i > 24 ? s.slice(0, i) : s; };   // the design's name; the whole title on hover
+async function pollDesign(){
+  clearTimeout(dmTimer);
+  try{
+    const b = await api("/api/design");
+    $("#dm").innerHTML = b.available ? designBoard(b) : "";
+    const live = !!(STATE && STATE.stages.optimize.running);
+    if(STATE.stages.optimize.run_id && live) dmTimer = setTimeout(pollDesign, 8000);
+  }catch(_){ if(STATE && STATE.stages.optimize.running) dmTimer = setTimeout(pollDesign, 15000); }
+}
+function designBoard(b){
+  const D = Object.fromEntries(b.designs.map(d => [d.id, d]));
+  const taken = b.offers.filter(o => o.taken_by).length;
+  const best = b.best.length ? b.best[b.best.length - 1].income : null;
+  const ref = b.runs.length ? b.runs[0].income : null;
+  const open = b.designs.filter(d => d.status === "open").length;
+  const kpi = `<div class="dmkpi">
+      <div><div class="k">best, search seed</div><div class="v">${best != null ? "$" + best.toFixed(2) : "—"}${ref ? ` <small>${(best / ref).toFixed(2)}× first run</small>` : ""}</div></div>
+      <div><div class="k">designs</div><div class="v">${b.designs.length} <small>${open} open · ${b.stack.length} shipped</small></div></div>
+      <div><div class="k">outer-loop offers</div><div class="v">${b.offers.length} <small>${taken} taken · ${b.offers.filter(o => o.evicted).length} evicted</small></div></div>
+      <div><div class="k">traffic runs</div><div class="v">${b.runs.length} <small>${b.runs.filter(r => r.gate).length} passed the gate</small></div></div></div>`;
+  const now = `<div class="dmnow"><div class="tx" title="${esc(b.now.text || "")}"><span class="lab"><span class="dot"></span>now</span>${esc(b.now.text || "—")}</div>${b.now.next ? `<div class="nx" title="${esc(b.now.next)}">next → <b>${esc(b.now.next)}</b></div>` : ""}</div>`;
+  const stack = b.stack.length ? `<div class="dmstack"><span class="lab">new bests</span><span class="blk">first run</span>` +
+      b.best.filter(p => D[p.design] && D[p.design].gain != null && !["configuration"].includes(D[p.design].field))
+        .filter((p, i, a) => a.findIndex(q => q.design === p.design) === i)
+        .map(p => { const d = D[p.design]; return `<span class="arr">→</span><span class="blk">${esc(d.id)} <span class="fld ${fcls(d.field)}">${esc(d.field)}</span> <b class="gainp">${pct(d.gain)}</b></span>`; }).join("") + `<span class="arr" style="margin-left:6px">each with its paired gain</span></div>` : "";
+  const rows = b.designs.map(d => `<tr><td>${esc(d.id)}</td><td><span class="fld ${fcls(d.field)}">${esc(d.field)}</span></td>
+      <td class="t" title="${esc(d.title)}">${esc(short(d.title))}${d.offer ? ` <span class="pill">offer ${esc(d.offer)}</span>` : ""}</td><td>${esc(d.source || "")}</td>
+      <td class="num">${d.expected && (d.expected[0] || d.expected[1]) ? `${d.expected[0]}–${d.expected[1]}%` : "—"}</td>
+      <td class="num ${d.gain > 0 ? "gainp" : d.gain < 0 ? "gainn" : ""}" title="${esc(d.evidence)}">${pct(d.gain, d.gain != null && Math.abs(d.gain) < 10 ? 1 : 0)}</td>
+      <td><span class="stp ${esc(d.status)}">${d.status === "completed" ? "closed" : esc(d.status)}</span></td></tr>`).join("");
+  // the agent's proposal pool first (taken, then open, newest first), the evicted after it, dimmed
+  const rank = o => o.taken_by ? 0 : o.evicted ? 2 : 1;
+  const offers = b.offers.slice().reverse().sort((p, q) => rank(p) - rank(q)).map(o => `<div class="offer ${o.taken_by ? "taken" : o.evicted ? "evicted" : ""}"><div class="oh"><b>${esc(o.id)}</b>
+      <span class="fld ${fcls(o.field)}">${esc(o.field)}</span><span>${o.expected ? `${o.expected[0]}–${o.expected[1]}%` : ""}</span><span class="sp"></span>
+      <span title="${o.evicted ? esc(o.evicted.repeats ? `repeats ${o.evicted.repeats}` : `expected ${(o.evicted.score ?? 0).toFixed(1)}% on what binds now`) : ""}">${o.taken_by ? `taken as ${esc(o.taken_by)}` : o.evicted ? `evicted${o.evicted.h != null ? " at " + o.evicted.h.toFixed(1) + " h" : ""}` : "in the pool"} · ${o.h != null ? o.h.toFixed(1) + " h" : ""}</span></div><div class="ot" title="${esc(o.title)}">${esc(short(o.title))}</div></div>`).join("");
+  return `<div class="sectitle" style="margin-top:4px"><span>design manager</span><span>every loss, offer, design, run and decision of this engagement, from its record</span></div>
+    <div class="dmhead">${now}${kpi}</div>
+    <div class="dmchart">${dmChart(b, D)}${stack}</div>
+    <div class="dmcols"><div><div class="sectitle"><span>designs</span><span>expected gain when filed · measured gain in its paired check</span></div>
+      <div class="tablewrap"><table class="dmtab"><tr><th>id</th><th>field</th><th>design</th><th>from</th><th>expected</th><th>measured</th><th>status</th></tr>${rows}</table></div></div>
+      <div><div class="sectitle"><span>outer-loop offers</span><span>the agent's pool, then the evicted</span></div>${offers || `<div class="empty">no offers yet</div>`}</div></div>`;
+}
+function dmChart(b, D){
+  // drawn at the width it is shown, so its text stays the size of the page's
+  const host = document.getElementById("dm"), W = Math.max(560, Math.round((host && host.clientWidth || 1024) - 24));
+  const H = Math.round(Math.max(250, Math.min(330, W * 0.3))), L = 54, R = 14, top = 58, bot = 30;
+  const T = Math.max(b.deadline_h || 0, ...b.runs.map(r => r.h), 1);
+  const ymax = Math.max(10, ...b.runs.map(r => r.income)) * 1.12;
+  const x = h => L + (W - L - R) * h / T, y = v => H - bot - (H - bot - top) * v / ymax;
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="income per GPU-hour of every traffic run">`;
+  for(let v = 0; v <= ymax; v += ymax > 120 ? 40 : 20){
+    s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#1c242e"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="#5b6878">$${v}</text>`;
+  }
+  for(let h = 0; h <= T + 0.05; h += 1) s += `<text x="${x(h)}" y="${H - 10}" text-anchor="middle" font-size="11" fill="#5b6878">${h}h</text>`;
+  // the outer loop: its sessions and its offers, above the runs
+  s += `<text x="${L - 8}" y="20" text-anchor="end" font-size="10.5" fill="#e8954a">outer</text><text x="${L - 8}" y="40" text-anchor="end" font-size="10.5" fill="#e8954a">loop</text>`;
+  for(const ss of b.sessions){
+    const y0 = ss.role === "designer" || ss.role === "reader" ? 12 : 30, endH = ss.end_h ?? b.now_h ?? ss.start_h, x0 = x(ss.start_h), x1 = x(endH);
+    s += `<rect x="${x0}" y="${y0}" width="${Math.max(2, x1 - x0)}" height="12" rx="3" fill="${ss.role === "designer" ? "#e8954a" : "#7a5233"}"><title>${ss.role} session ${ss.start_h.toFixed(2)}–${endH.toFixed(2)} h${ss.end_h == null ? " (running)" : ""}</title></rect>`;
+  }
+  for(const o of b.offers){
+    if(o.h == null) continue;
+    s += `<path d="M${x(o.h) - 5},${top - 12} L${x(o.h) + 5},${top - 12} L${x(o.h)},${top - 4} Z" fill="${o.taken_by ? "#4fd1c5" : "none"}" stroke="${o.taken_by ? "#4fd1c5" : "#e8954a"}" stroke-width="1.4"><title>${esc(o.id)} ${esc(o.field)}: ${esc(o.title)}</title></path>`;
+  }
+  // the best so far on the search seed, then every run
+  if(b.best.length){
+    let p = `M${x(b.best[0].h)},${y(b.best[0].income)}`;
+    for(let i = 1; i < b.best.length; i++) p += ` H${x(b.best[i].h)} V${y(b.best[i].income)}`;
+    p += ` H${x(Math.min(b.now_h ?? T, T))}`;
+    s += `<path d="${p}" fill="none" stroke="#4fd1c5" stroke-width="2"/>`;
+  }
+  for(const r of b.runs){
+    const cx = x(r.h), cy = y(r.income), search = r.seed === b.search_seed;
+    const tip = `${r.id} · seed ${r.seed} · ${r.load} sessions · $${r.income.toFixed(2)}/GPU-h${r.design ? " · " + r.design : ""}`;
+    s += !r.gate ? `<g stroke="#f85149" stroke-width="2"><line x1="${cx - 4}" y1="${cy - 4}" x2="${cx + 4}" y2="${cy + 4}"/><line x1="${cx - 4}" y1="${cy + 4}" x2="${cx + 4}" y2="${cy - 4}"/><title>${tip}</title></g>`
+      : `<circle cx="${cx}" cy="${cy}" r="5" fill="${search ? "#4fd1c5" : "#0b0e12"}" stroke="#4fd1c5" stroke-width="1.6"><title>${tip}</title></circle>`;
+  }
+  // name the designs that set a new best
+  const seen = new Set();
+  for(const p of b.best){
+    const d = D[p.design];
+    if(!d || seen.has(d.id) || d.field === "configuration" || d.gain == null) continue;
+    seen.add(d.id);
+    s += `<text x="${x(p.h) - 6}" y="${y(p.income) - 9}" text-anchor="end" font-size="12.5" fill="#d7dee7">${esc(d.id)} <tspan fill="#3fb950">${pct(d.gain)}</tspan></text>`;
+  }
+  return s + `</svg><div class="dmlegend"><span><i style="background:#4fd1c5"></i>search seed</span><span><i style="border:1.6px solid #4fd1c5;width:7px;height:7px"></i>other development seeds</span>
+    <span><i style="background:#e8954a;border-radius:2px"></i>designer session</span><span><i style="background:#7a5233;border-radius:2px"></i>scout session</span><span>▼ offer (filled: taken)</span><span style="color:#f85149">✕ failed gate</span></div>`;
+}
+
+// Transcript times are UTC (ISO); the runner and stage logs are the console's local time. Show one clock.
+function localTime(t){ const d = new Date(t); return isNaN(d) ? String(t).slice(11, 19) : d.toLocaleTimeString("en-GB", {hour12: false}); }
+function evHtml(e){
+  const head = {reasoning:"thinking", message:e.role || "message", tool_call:`→ ${e.name}`, tool_result:e.error ? "← error" : "← result", compaction:"— context compacted —"}[e.kind] || e.kind;
+  let body = e.text || "";
+  if(e.kind === "tool_call"){ try{ const j = JSON.parse(body); body = j.command || j.description || j.prompt || j.file_path || body; }catch(_){} }
+  const clip = body.length > 2400 ? body.slice(0, 2400) + " …" : body;
+  return `<div class="ev ${e.kind}${e.error ? " err" : ""}"><div class="h">${esc(head)}${e.agent !== "main" ? " · " + esc(e.agent) : ""}${e.t ? " · " + esc(localTime(e.t)) : ""}</div><pre>${esc(clip)}</pre></div>`;
+}
+async function pollAgent(){
+  clearTimeout(agentTimer);
+  let more = false;
+  try{
+    const d = await api(`/api/agent?since=${agentNext}`);
+    const el = $("#agent");
+    const shown = d.events.filter(e => e.kind !== "attachment");      // session context, not the agent's work
+    if(shown.length){
+      if(el.querySelector(".empty")) el.innerHTML = "";
+      const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 40;
+      el.insertAdjacentHTML("beforeend", shown.map(evHtml).join(""));
+      while(el.childNodes.length > 1500) el.removeChild(el.firstChild);
+      if(stick) el.scrollTop = el.scrollHeight;
+    }
+    agentNext = d.next;
+    if(d.counts){ const c = d.counts; $("#agentCounts").textContent = [["reasoning", "think"], ["message", "msg"], ["tool_call", "calls"]].filter(([k]) => c[k]).map(([k, w]) => `${c[k]} ${w}`).join(" · "); }
+    more = d.events.length >= 400;
+  }catch(_){}
+  const live = STATE && STATE.stages.optimize.running;
+  agentTimer = setTimeout(pollAgent, more ? 300 : (live ? 4000 : 60000));
+}
+
+// ------------------------------------------------------------------ actions
+$$(".step").forEach(e => e.onclick = () => go(e.dataset.stage));
+$("#validateBtn").onclick = async () => {
+  try{
+    for(let i = 1; i < PAGES.length; i++){ const miss = required(i); if(miss.length){ page = i; renderWizard(); $("#wMsg").innerHTML = `<span class="st-fail">Missing: ${esc(miss.join(", "))}</span>`; return; } }
+    await api("/api/validate", readForm());
+    dirty = false;
+    const f = $("#cfg"); f.hf_token.value = f.api_key.value = f.modal_token_secret.value = f.daytona_api_key.value = "";
+    $("#checks").innerHTML = "";
+    await refresh(); go("validate"); page = PAGES.length; renderWizard(); follow("validate"); pollState();
+  }catch(e){ alert(e.message); }
+};
+// A restarted console has forgotten the keys (memory only): ask for what this stage needs, nothing else changes.
+async function ensureSecrets(needKey){
+  const want = {};
+  if(STATE.config?.hardware?.backend === "modal" && !STATE.secrets.modal_token){
+    const id = prompt("The console no longer holds your Modal token (it restarted). Modal token ID (ak-…):"); if(!id) return false;
+    const sec = prompt("Modal token secret (as-…):"); if(!sec) return false;
+    want.modal_token_id = id.trim(); want.modal_token_secret = sec.trim();
+  }
+  if(STATE.config?.hardware?.backend === "daytona" && !STATE.secrets.daytona_key){
+    const k = prompt("The console no longer holds your Daytona API key (it restarted). Daytona API key (dtn_…):"); if(!k) return false;
+    want.daytona_api_key = k.trim();
+  }
+  if(needKey && !STATE.secrets.api_key){
+    const k = prompt("The console no longer holds the model API key (it restarted). Paste it to continue:"); if(!k) return false;
+    want.api_key = k.trim();
+  }
+  if(Object.keys(want).length){ try{ await api("/api/secrets", {secrets: want}); await refresh(); }catch(e){ alert(e.message); return false; } }
+  return true;
+}
+$("#referenceBtn").onclick = async () => { if(!(await ensureSecrets(false))) return; try{ await api("/api/reference", {}); await refresh(); go("reference"); follow("reference"); pollState(); }catch(e){ alert(e.message); } };
+$("#optimizeBtn").onclick = async () => {
+  if(!(await ensureSecrets(true))) return;
+  try{ await api("/api/optimize", {}); clearTimeout(dmTimer); agentNext = 0; sawAcceptance = false; $("#agent").innerHTML = ""; $("#dm").innerHTML = ""; $("#optBanner").innerHTML = $("#accBanner").innerHTML = $("#accTests").innerHTML = "";
+       await refresh(); go("optimize"); follow("optimize"); pollProgress(); pollAgent(); pollDesign(); pollState(); }catch(e){ alert(e.message); }
+};
+$("#referenceStop").onclick = async () => { if(confirm("Stop the reference and release its GPUs?")){ await api("/api/stop", {stage:"reference"}); refresh(); } };
+$("#optimizeStop").onclick = async () => { if(confirm("Stop the agent and release its GPUs? The run will not be graded.")){ await api("/api/stop", {stage:"optimize"}); refresh(); } };
+$("#acceptanceStop").onclick = async () => { if(confirm("Stop acceptance and release its GPU? The delivered system will not be graded.")){ await api("/api/stop", {stage:"acceptance"}); refresh(); } };
+$("#newBtn").onclick = async () => {
+  if(!confirm("Start a new engagement? This one is kept on disk but no longer shown.")) return;
+  try{
+    STATE = await api("/api/new", {});
+    clearTimeout(dmTimer); $("#dm").innerHTML = "";
+    Object.values(streams).forEach(s => s.close()); streams = {};
+    sloDraft = {}; sloSig = ""; pickedLoad = null;
+    agentNext = 0; $("#agent").innerHTML = `<div class="empty">the agent's reasoning, messages and tool calls stream here</div>`;
+    STAGES.forEach(s => $("#t-" + s).innerHTML = "");
+    $("#checks").innerHTML = `<li><span></span><span class="l">—</span><span class="d">not validated yet</span></li>`;
+    $("#optBanner").innerHTML = $("#accBanner").innerHTML = $("#accTests").innerHTML = ""; $("#bar").style.width = $("#accBar").style.width = "0%"; $("#refSeeds").innerHTML = $("#optSeeds").innerHTML = ""; sawAcceptance = false;
+    $("#cfg").reset(); $("#tests").innerHTML = ""; addTest(); pickedTests = new Set(); gpuOptions();
+    page = 1; visited = 1; dirty = false; go("validate");
+  }catch(e){ alert(e.message); }
+};
+function pills(){
+}
+
+// ------------------------------------------------------------------ the local GPU panel (every page, every 5 s)
+let gpuTimer = null;
+async function pollGpus(){
+  clearTimeout(gpuTimer);
+  try{
+    const d = await api("/api/gpus"), g = d.gpus || [];
+    const free = g.filter(x => x.state === "free").length, ours = g.filter(x => x.state === "ours").length;
+    const names = [...new Set(g.map(x => x.name))].join(", ");
+    $("#gpuSum").innerHTML = g.length ? `<b class="st-ok">${free} free</b> · ${ours} ours · ${g.length - free - ours} other users · of ${g.length} ${esc(names)}` : (d.error ? esc(d.error) : "no GPUs on this host");
+    $("#gpuTiles").innerHTML = g.map(x => {
+      const mem = x.memory_total_mib ? 100 * x.memory_used_mib / x.memory_total_mib : 0;
+      const who = x.state === "ours" ? `ours: ${x.held_by.purpose || ""} ${x.held_by.run || ""}` : x.state === "busy" ? "another user's job" : "free";
+      const tip = `GPU ${x.index} · ${x.name} · ${who} · ${(x.memory_used_mib / 1024).toFixed(1)} / ${(x.memory_total_mib / 1024).toFixed(0)} GiB · util ${x.util ?? "–"}%`;
+      return `<div class="gtile ${x.state}" title="${esc(tip)}"><div class="gi"><span>${x.index}</span><span class="gs">${x.state === "ours" ? "ours" : x.state}</span></div><div class="gm"><div style="width:${mem.toFixed(0)}%"></div></div><div class="gu"><div style="width:${x.util || 0}%"></div></div></div>`;
+    }).join("");
+    $("#gpuAge").textContent = "updated " + new Date(d.time * 1000).toLocaleTimeString("en-GB", {hour12: false});
+  }catch(_){ $("#gpuAge").textContent = "GPU status unavailable"; }
+  gpuTimer = setTimeout(pollGpus, 5000);
+}
+
+// Sticky panels sit under the header (title, stages, GPU panel): use its real height, which wraps on narrow screens.
+function fitTop(){ const t = document.querySelector(".top"); if(t) document.documentElement.style.setProperty("--top", t.offsetHeight + "px"); }
+window.addEventListener("resize", fitTop);
+
+(async function init(){
+  META = await api("/api/meta");
+  STATE = await api("/api/state");
+  pills(); pollGpus().then(fitTop); fitTop();
+  const f = $("#cfg");
+  Object.entries(META.providers).forEach(([k, v]) => f.provider.add(new Option(v.label, k)));
+  META.efforts.forEach(e => f.effort.add(new Option(e, e)));
+  f.effort.value = "max";
+  f.provider.onchange = () => { f.agent_model.placeholder = META.providers[f.provider.value].default_model; };
+  f.provider.onchange();
+  gpuOptions(); addTest();
+  fillForm(STATE.input);
+  const stg = STATE.stages;
+  // Every page counts as visited only for a configuration that has been validated; a pre-filled draft is walked
+  // through from page 1.
+  if(STATE.input && stg.validate.status !== "pending"){ visited = PAGES.length; page = PAGES.length; }
+  $("#wBack").onclick = () => goPage(page - 1);
+  active = stg.acceptance.status !== "pending" ? "acceptance" : stg.optimize.status !== "pending" ? "optimize" : stg.reference.status !== "pending" ? "reference" : "validate";
+  sawAcceptance = stg.acceptance.status !== "pending";
+  render(); refreshSeeds(); refreshSlo();
+  follow(active);
+  pollState();
+  if(stg.optimize.run_id){ pollProgress(); pollAgent(); pollDesign(); refreshAcceptance(); }
+})();
+</script>
+</body>
+</html>

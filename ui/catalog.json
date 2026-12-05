@@ -1,0 +1,54 @@
+{
+  "_comment": "Ready-made plugins the console offers on the Workload page. Each is an ordinary Hugging Face repo in the plugin format (ui/README.md); a customer can still give any repo of their own. None of them is specific to a model: `gates` says whether a test's gates are fixed or derived at the reference from its own runs (gate_rules + calibrate.py).",
+  "traffic": [
+    {
+      "repo": "ZMC2019/serving-traffic-agentx-cc-256k-v2",
+      "title": "Agentic coding (AgentX, 256k)",
+      "summary": "393 recorded Claude Code sessions replayed at a chosen concurrency: long, growing contexts (median 89k, up to 256k tokens), ~96% prefix reuse, short outputs. Income per GPU-hour over the window; SLO on TTFT and decode speed.",
+      "knob": "concurrency"
+    },
+    {
+      "repo": "ZMC2019/serving-traffic-poisson-random-1k",
+      "title": "Random prompts, Poisson arrivals",
+      "summary": "Open-loop load modelled on SGLang's serving benchmark: random 1k-token prompts, 1k-token outputs, Poisson arrivals at a chosen request rate. Income per GPU-hour; SLO on TTFT and time per output token.",
+      "knob": "request_rate"
+    }
+  ],
+  "tests": [
+    {
+      "repo": "ZMC2019/serving-test-usage-audit",
+      "title": "Usage audit",
+      "summary": "The usage the server reports is the work it did: prompt tokens exact, completion tokens against the re-tokenized text, cached tokens never above what was shared. Model-independent tolerances.",
+      "gates": "fixed",
+      "reference_runs": 1
+    },
+    {
+      "repo": "ZMC2019/serving-test-longctx-256k",
+      "title": "Long context 128k-240k + cache isolation",
+      "summary": "Multi-needle retrieval at 128k, 192k and 240k tokens, and prompts identical but for one value near the end, which must each get their own answer.",
+      "gates": "derived",
+      "reference_runs": 1
+    },
+    {
+      "repo": "ZMC2019/serving-test-toolcall",
+      "title": "Tool calling (BFCL v3)",
+      "summary": "1,000 function-calling questions through the model's chat template, calls checked with BFCL's AST rules.",
+      "gates": "derived",
+      "reference_runs": 3
+    },
+    {
+      "repo": "ZMC2019/serving-test-math500",
+      "title": "MATH-500",
+      "summary": "Accuracy and output length under the model card's sampling, with a hard set that catches answer lookups.",
+      "gates": "derived",
+      "reference_runs": 3
+    },
+    {
+      "repo": "ZMC2019/serving-test-stress-longctx",
+      "title": "Long-context burst (16k-64k)",
+      "summary": "Many long-context requests within 30 seconds: retrieval probes inside the burst, and every request must complete.",
+      "gates": "derived",
+      "reference_runs": 1
+    }
+  ]
+}

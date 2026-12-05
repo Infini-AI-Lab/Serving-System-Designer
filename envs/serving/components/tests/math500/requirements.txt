@@ -1,0 +1,11 @@
+# Built into /opt/serving-env/venvs/math500 at image build time (uv pip install --index-strategy unsafe-best-match).
+# torch comes from the CPU index: lighteval needs it importable, the judge never touches a GPU.
+# Pinned to the set that resolves together (lighteval 0.13.0 pins latex2sympy2_extended 1.0.6 -> math-verify 0.5.2).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.14.0+cpu
+transformers==5.17.0
+lighteval==0.13.0
+math-verify==0.5.2
+latex2sympy2-extended==1.0.6
+antlr4-python3-runtime==4.13.2
+sympy==1.14.0

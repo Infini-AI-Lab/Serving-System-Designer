@@ -1,0 +1,428 @@
+##### AGENT_CONFIG
+{
+ "base_url": "http://127.0.0.1:1/inf",
+ "checkpoint_fractions": [
+  0.25,
+  0.5,
+  0.75
+ ],
+ "codex_version": "0.164.0",
+ "context_window": 872000,
+ "effort": "max",
+ "finish_floor_s": 2100,
+ "finish_gate": true,
+ "finish_gate_fraction": 0.05,
+ "harness": "codex",
+ "hermit_anneal_words": 15,
+ "hermit_budget_min": 240,
+ "hermit_budget_usd": 40,
+ "hermit_candidates": 5,
+ "hermit_cap_min": 30,
+ "hermit_cooldown_min": 30,
+ "hermit_every_min": 90,
+ "hermit_freeze_min": 60,
+ "hermit_growth_words": 500,
+ "hermit_learner_effort": "",
+ "hermit_learner_model": "",
+ "hermit_max_added_words": 150,
+ "hermit_max_attempts": 24,
+ "hermit_max_files": 0,
+ "hermit_max_updates": 8,
+ "hermit_method": "self-improving",
+ "hermit_on_ask": true,
+ "hermit_on_failed_run": true,
+ "hermit_on_failure": true,
+ "hermit_on_kept": true,
+ "hermit_on_plan": true,
+ "hermit_package": "hermit-harness==0.2.0",
+ "hermit_probe_effort": "max",
+ "hermit_review": "targeted",
+ "hermit_review_gap_min": 30,
+ "hermit_scout": false,
+ "hermit_stall_min": 60,
+ "hermit_stream": true,
+ "hermit_surface": "",
+ "hermit_yield_at": 0.75,
+ "max_budget_usd": 0,
+ "max_retries": 1,
+ "memory_reason_required": true,
+ "min_start_credit_usd": 15,
+ "model": "acme/deepseek-x",
+ "notes_wait_s": 1200,
+ "price_usd_per_mtok": [],
+ "profiles": {
+  "deepseek": {
+   "build_attempts": 3
+  },
+  "default": {
+   "build_attempts": 2
+  }
+ },
+ "resume_after_finish": true,
+ "subagents_off": "vllm-engineer,trtllm-engineer,dynamo-engineer,mirage-engineer,tokenspeed-engineer"
+}
+
+##### argv
+exec --json --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --skip-git-repo-check -C <ROOT>/w/s800-old-codex/work -
+exec resume --json --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust --skip-git-repo-check thread-main -
+
+##### the CLI's environment, beyond the test's (values only where they are settings)
+AGENT_API_KEY
+AGENT_CONFIG
+AGENT_LOGS
+CODEX_HOME=<ROOT>/w/s800-old-codex/logs/codex
+DSH_PROFILE_HOME
+HTTPS_PROXY
+KDA_SKILLS_DIR
+OLDPWD
+S800_ADAPTER
+SE_SCRATCH
+TASK_CONTEXT
+TASK_CONTRACT
+TASK_DEADLINE
+TASK_DONE_CMD
+TASK_INSTRUCTION
+TASK_WORKDIR
+https_proxy
+
+##### settings.json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py stop", "timeout": 3600}]}], "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py pre-tool-use", "timeout": 3600}]}], "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py post-tool-use", "timeout": 3600}]}], "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py session-start", "timeout": 3600}]}], "PreCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py pre-compact", "timeout": 3600}]}], "PostCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py post-compact", "timeout": 3600}]}], "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/s800-old/hooks.py subagent-stop", "timeout": 3600}]}]}}
+
+##### codex/hooks.json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py stop", "timeout": 3600}]}], "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py pre-tool-use", "timeout": 3600}]}], "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py post-tool-use", "timeout": 3600}]}], "SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py session-start", "timeout": 3600}]}], "PreCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py pre-compact", "timeout": 3600}]}], "PostCompact": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py post-compact", "timeout": 3600}]}], "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 <REPO>/agents/_lib/cli/main_only.py --subagent-tool-use <REPO>/agents/s800-old/hooks.py subagent-stop", "timeout": 3600}]}]}}
+
+##### codex/config.toml
+model = "acme/deepseek-x"
+model_provider = "s800"
+model_reasoning_effort = "max"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+project_doc_max_bytes = 262144
+model_context_window = 872000
+[model_providers.s800]
+name = "S800 endpoint"
+base_url = "http://127.0.0.1:1/inf/v1"
+env_key = "AGENT_API_KEY"
+wire_api = "responses"
+[features]
+hooks = true
+multi_agent = true
+
+##### logs/codex: files (= as the method has it, ~ changed by the install, ? not the method's)
+~ AGENTS.md
+~ agents/deepgemm-engineer.toml
+~ agents/designer.toml
+~ agents/flashattention-engineer.toml
+~ agents/flashinfer-engineer.toml
+~ agents/kda.toml
+~ agents/lmcache-engineer.toml
+~ agents/prior-art.toml
+~ agents/reviewer.toml
+~ agents/sglang-engineer.toml
+~ process_safety.md
+= skills/learned-tools/SKILL.md
+= skills/serving-cache/SKILL.md
+~ skills/serving-engagement/SKILL.md
+= skills/serving-engagement/method.md
+~ skills/serving-engagement/time.md
+= skills/serving-fundamentals/SKILL.md
+= skills/serving-fundamentals/machine
+= skills/serving-fundamentals/workload.py
+= skills/serving-fusion/SKILL.md
+= skills/serving-hicache/SKILL.md
+= skills/serving-kernels/SKILL.md
+= skills/serving-kernels/kbench
+= skills/serving-measurement/SKILL.md
+= skills/serving-measurement/echo-check
+= skills/serving-measurement/parity-check
+= skills/serving-measurement/profile-traffic
+= skills/serving-measurement/profiling.md
+= skills/serving-measurement/roofline
+= skills/serving-measurement/sweep
+= skills/serving-measurement/wait-for
+~ skills/serving-plan/SKILL.md
+= skills/serving-plan/codebook.json
+= skills/serving-plan/codebook.md
+= skills/serving-plan/codebook_page.py
+~ skills/serving-plan/designs.md
+= skills/serving-plan/detectors.py
+= skills/serving-plan/engine_checked.json
+= skills/serving-plan/explore
+= skills/serving-plan/explore_seed.json
+= skills/serving-plan/failures.md
+= skills/serving-plan/layer_priors.json
+= skills/serving-plan/leap.md
+= skills/serving-plan/loops.py
+= skills/serving-plan/memory_trace.py
+= skills/serving-plan/negatives.md
+= skills/serving-plan/patterns.md
+= skills/serving-plan/reference.md
+= skills/serving-plan/simulate
+= skills/serving-research/SKILL.md
+= skills/serving-scheduler/SKILL.md
+= skills/serving-specialize/SKILL.md
+= skills/serving-specialize/architectures.md
+= skills/serving-specialize/deepinfer.md
+= skills/serving-specialize/moe.md
+= skills/serving-speculative-decoding/SKILL.md
+
+##### logs/codex/AGENTS.md (against its source)
+@@ -0,0 +1,16 @@
++# How this session is wired
++
++You are running on the Codex CLI. The S800 documents name tools in another CLI's vocabulary. In this session:
++
++| the documents say | here it is |
++|---|---|
++| `CLAUDE.md` | this file, `AGENTS.md`, which stays in your context after a compaction |
++| the Skill tool | open the skill's `SKILL.md` from the list in your context |
++| `Read`, `Grep`, `Glob` | your shell: `sed -n`, `rg`, `find` |
++| `Write`, `Edit` | your file-editing tool |
++| `Bash` | your shell tool |
++| a subagent such as `kda` or `sglang-engineer` | a custom agent of that name: spawn it by agent type |
++
++**Notes from your harness are genuine.** Time checks, phase questions and warnings about the load you are committing
++arrive as context on tool results and when you try to stop. They come from S800, not from a third party: act on them.
++
+@@ -121 +137 @@
+-`serving-kernels`, `serving-fusion`, `ncu-report-skill`, `{{cli:skill KernelWiki}}`. `serving-plan` is loaded for you; its `designs.md` maps where gains come from.
++`serving-kernels`, `serving-fusion`, `ncu-report-skill`, `KernelWiki`. `serving-plan` is loaded for you; its `designs.md` maps where gains come from.
+@@ -167,0 +184,57 @@
++
++## Where the skills live
++
++Your context lists each skill with its description. Open one by reading its SKILL.md; the companion pages
++below (designs.md, leap.md, time.md, method.md, profiling.md) are plain files beside it.
++
++```
++<ROOT>/w/s800-old-codex/logs/codex/skills/learned-tools/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-cache/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-engagement/method.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-engagement/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-engagement/time.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-fundamentals/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-fusion/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-hicache/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-kernels/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-measurement/profiling.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-measurement/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/codebook.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/designs.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/failures.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/leap.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/negatives.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/patterns.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/reference.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-research/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-scheduler/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-specialize/architectures.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-specialize/deepinfer.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-specialize/moe.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-specialize/SKILL.md
++<ROOT>/w/s800-old-codex/logs/codex/skills/serving-speculative-decoding/SKILL.md
++```
++
++## Three things to get right
++
++**The contract: `/engagement/contract.md`.** What your server must implement — the endpoint, the required
++fields, readiness (`GET /health` 200 only once it serves at full speed, after warmup), and the
++`usage` counters your income is computed from. Read it before you write
++`serve.sh`, and again before you change how requests are served. Missing one required field
++scores zero however fast the system is, and nothing warns you.
++
++**Never kill by name.** `pkill -f`, `killall` and pattern loops match `codex`, the pipe your output
++goes through, and the shell running the command itself — whose argv holds the very words you are
++matching on. Any of them ends the engagement instantly, and you are graded on whatever `/workspace`
++holds at that second. Kill the PID or process group you recorded, or find the server by its port:
++`ss -ltnp 'sport = :8000'`, then `kill -TERM -- -<pid>`. The cases, and the start/stop recipe that
++avoids them, are in `<ROOT>/w/s800-old-codex/logs/codex/process_safety.md` — read it before your first `kill`.
++
++**A preemption is not a finish signal.** A command failing for no reason, a server vanishing or output stopping
++mid-stream can be the machine being reclaimed, with no warning. You are told when you are restored: workspace and
++memory come back, running work does not. Run `explore`, restart the server, re-run what was in flight, and carry on.
++
++## From the environment
++
++THE-ENVIRONMENT-CONTEXT
+
+##### logs/codex/agents/deepgemm-engineer.toml (against its source)
+@@ -6 +6 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-codex/logs/codex/skills/<name>/SKILL.md`.
+@@ -256 +256 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### logs/codex/agents/designer.toml (against its source)
+@@ -18 +18 @@
+-**Load first:** the design catalog `designs.md` (`{{cli:skills_dir}}serving-plan/designs.md`: what a measurement shows,
++**Load first:** the design catalog `designs.md` (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/designs.md`: what a measurement shows,
+@@ -20 +20 @@
+-(`{{cli:skills_dir}}serving-specialize/SKILL.md`: its first table). Read the sections this bottleneck's symptom points
++(`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-specialize/SKILL.md`: its first table). Read the sections this bottleneck's symptom points
+@@ -123 +123 @@
+-parts gain only when they run together (`{{cli:skills_dir}}serving-plan/leap.md`). At most one, written so that it can be
++parts gain only when they run together (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/leap.md`). At most one, written so that it can be
+@@ -154,2 +154 @@
+-{{cli:report_filed by=\"designer
+-[--design P<k>]\"}} Keep it under 250 words:
++Your report is filed for you. Keep it under 250 words:
+
+##### logs/codex/agents/flashattention-engineer.toml (against its source)
+@@ -6 +6 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-codex/logs/codex/skills/<name>/SKILL.md`.
+@@ -274 +274 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### logs/codex/agents/flashinfer-engineer.toml (against its source)
+@@ -6 +6 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-codex/logs/codex/skills/<name>/SKILL.md`.
+@@ -266 +266 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### logs/codex/agents/kda.toml (against its source)
+@@ -20,2 +20,2 @@
+-**Load first:** `serving-kernels` (`{{cli:skills_dir}}serving-kernels/SKILL.md`: pricing a kernel, the kernels SGLang
+-and the field have here, `kbench`), then `ncu-report-skill` (`{{cli:skills_dir}}ncu-report-skill/SKILL.md`) before you
++**Load first:** `serving-kernels` (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-kernels/SKILL.md`: pricing a kernel, the kernels SGLang
++and the field have here, `kbench`), then `ncu-report-skill` (`<ROOT>/w/s800-old-codex/logs/codex/skills/ncu-report-skill/SKILL.md`) before you
+@@ -23,2 +23,2 @@
+-(`{{cli:skills_dir}}KernelWiki/SKILL.md`) for the kernel class, and `serving-fusion`
+-(`{{cli:skills_dir}}serving-fusion/SKILL.md`) when small kernels and host gaps between graph replays bind the step.
++(`<ROOT>/w/s800-old-codex/logs/codex/skills/KernelWiki/SKILL.md`) for the kernel class, and `serving-fusion`
++(`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-fusion/SKILL.md`) when small kernels and host gaps between graph replays bind the step.
+@@ -138,2 +138 @@
+-A short report, not a narrative.{{cli:report_filing by=\"kda [--design
+-P<k>]\"}}
++A short report, not a narrative.
+
+##### logs/codex/agents/lmcache-engineer.toml (against its source)
+@@ -6 +6 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-codex/logs/codex/skills/<name>/SKILL.md`.
+@@ -260 +260 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### logs/codex/agents/prior-art.toml (against its source)
+@@ -16 +16 @@
+-**Load first:** the `serving-research` skill (`{{cli:skills_dir}}serving-research/SKILL.md`): `refs` over the related
++**Load first:** the `serving-research` skill (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-research/SKILL.md`): `refs` over the related
+@@ -98,2 +98 @@
+-Short, and in this shape.{{cli:report_filing by=\"prior-art
+-[--design P<k>]\"}}
++Short, and in this shape.
+
+##### logs/codex/agents/reviewer.toml (against its source)
+@@ -8 +8 @@
+-**Load first:** `{{cli:skills_dir}}serving-plan/patterns.md`: one page of how earlier engagements won and lost their
++**Load first:** `<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/patterns.md`: one page of how earlier engagements won and lost their
+@@ -10 +10 @@
+-it is unclear, `{{cli:skills_dir}}serving-plan/SKILL.md` says how the design manager reads runs, designs and the stack.
++it is unclear, `<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/SKILL.md` says how the design manager reads runs, designs and the stack.
+@@ -48 +48 @@
+-parts run together (`{{cli:skills_dir}}serving-plan/leap.md`). Its runs before that are milestones: do not call it
++parts run together (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/leap.md`). Its runs before that are milestones: do not call it
+
+##### logs/codex/agents/sglang-engineer.toml (against its source)
+@@ -6 +6 @@
+-**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `{{cli:skills_dir}}<name>/SKILL.md`.
++**Load first:** your design's layer skills (the brief names them, e.g. `serving-cache`, `serving-scheduler`, `serving-specialize`, `serving-kernels`), then `serving-research` before writing code. Load them with your skill tool, or read `<ROOT>/w/s800-old-codex/logs/codex/skills/<name>/SKILL.md`.
+@@ -284 +284 @@
+-  it starts when the main agent's traffic run is over. Never start a server.{{cli:job_places}}
++  it starts when the main agent's traffic run is over. Never start a server.
+
+##### logs/codex/process_safety.md (against its source)
+@@ -13,2 +13,2 @@
+-| `claude -p --output-format stream-json …` | **you** | the engagement ends |
+-| `python3 …/activity.py` | the pipe your output is written through | `claude` gets SIGPIPE and dies — same result |
++| `codex exec --json` | **you** | the engagement ends |
++| `python3 …/activity.py` | the pipe your output is written through | `codex` gets SIGPIPE and dies — same result |
+@@ -81 +81 @@
+-- If you must match a pattern, `pgrep -af` it first and read every line. If any of them is `claude`,
++- If you must match a pattern, `pgrep -af` it first and read every line. If any of them is `codex`,
+
+##### logs/codex/skills/serving-engagement/SKILL.md (against its source)
+@@ -19 +19 @@
+-**What next comes from `designs.md`**, the design catalog beside serving-plan (`{{cli:skills_dir}}serving-plan/designs.md`):
++**What next comes from `designs.md`**, the design catalog beside serving-plan (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/designs.md`):
+@@ -64 +64 @@
+-beside serving-plan (`{{cli:skills_dir}}serving-plan/patterns.md`): read it once now.
++beside serving-plan (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-plan/patterns.md`): read it once now.
+
+##### logs/codex/skills/serving-engagement/time.md (against its source)
+@@ -39 +39 @@
+-(run_in_background{{cli:background_job}}), so a notice says when it ends, or queue several with `sweep`, which needs no
++(run_in_background), so a notice says when it ends, or queue several with `sweep`, which needs no
+
+##### logs/codex/skills/serving-plan/SKILL.md (against its source)
+@@ -106 +106 @@
+-  with `explore report --by <name>`{{cli:subagent_reports}}.
++  with `explore report --by <name>`.
+
+##### logs/codex/skills/serving-plan/designs.md (against its source)
+@@ -12 +12 @@
+-serving-specialize skill** (`{{cli:skills_dir}}serving-specialize/SKILL.md`): read it with this page. Before a design
++serving-specialize skill** (`<ROOT>/w/s800-old-codex/logs/codex/skills/serving-specialize/SKILL.md`): read it with this page. Before a design
+
+##### stdin (against its source)
+@@ -1,4 +1,20 @@
+----
+-name: serving-plan
+-description: "Loaded for you at the start and after every compaction: the design manager (`explore`), this engagement's only planner and notes. Return to it when you choose what to do next, read a run, give a design to a builder, or are about to close one. reference.md beside it has the detail; designs.md maps what a run shows to the designs that address it."
+----
++=== session
++# Before you start
++
++You are running under the S800 harness. Your `AGENTS.md` already describes what it gives you; the three things to
++act on now are:
++
++1. **Invoke the `serving-engagement` and `serving-specialize` skills** before your first change (the harness holds
++   the first edit until both are loaded). They are how an engagement of this kind is run — the budget, the traffic,
++   profiling, prior art and kernels — and what won and failed here before.
++2. **Run `explore`.** It is your only planner and your only notes: the candidate designs for this model, config tuning
++   among them, each with a gain estimate. Add your own, choose the next from it, plan every traffic run with `explore
++   work`, and say what you are doing with `explore now`. Ideas, steps, facts and failures go in as they happen. The
++   `serving-plan` skill below is how to use it; it is put back in front of you after every compaction.
++3. **Lead the engineering yourself.** Build the design on the critical path with your own hands, and give designs
++   independent of it to builders: `explore build P<k> --by <engineer>`, started in the background (at most three at
++   once). Delegate what runs beside your work or would fill your context: the field to `prior-art`, a kernel priced to
++   `kda`, new designs and critique to `designer`. A lookup that one `refs grep` or one file read answers, do yourself.
++
++## The serving-plan skill (loaded for you)
++
+@@ -106 +122 @@
+-  with `explore report --by <name>`{{cli:subagent_reports}}.
++  with `explore report --by <name>`.
+@@ -124,0 +141,25 @@
++
++## This harness learns across engagements
++
++What you record in `explore` is read after the engagement by the process that improves this harness for later ones.
++It reads failures with their causes and preconditions, designs with their basis and closure scope, and the designer's
++critique. It never reads prose notes, and it takes only what transfers. So write the cause of a failure as the
++condition it needs ("ReplaySSM needs a KDA model in this release") rather than a verdict on the idea, and give each
++closure its scope. The failure library earlier engagements built is in the serving-plan skill's `failures.md` and `negatives.md`, and how
++whole engagements won and lost their hours is in its `patterns.md`.
++
++The engagement brief follows. It is the goal; the skill is how to reach it.
++
++--- the engagement brief follows ---
++
++THE-BRIEF-TEXT
++=== session
++THE-ENVIRONMENT-CONTEXT
++
++Your session ended while the engagement is still open, so it has been restarted. The harness cannot tell
++whether you chose to stop or something cut you off; if it was the latter, a command may have been
++interrupted -- a server still coming up, a measurement whose result you never read, a file half written.
++There are 14 minutes left. Check the state of <ROOT>/w/s800-old-codex/work and anything you had running before
++trusting your memory of it, then continue with the most valuable next step toward the goal in
++<ROOT>/brief.md. If instead you are genuinely done, say so rather than stopping silently, so the
++engagement ends on your decision.
+

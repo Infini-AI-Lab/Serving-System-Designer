@@ -1,0 +1,41 @@
+name = "Qwen3.8-27B-FP8"
+hf_repo = "Qwen/Qwen3.8-27B-FP8"
+revision = "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"     # 30.9 GB, not gated
+path = "/models/Qwen3.8-27B-FP8"
+
+# DFLASH speculative decoding with the same draft the BF16 task serves (3.8 GB).
+draft_hf_repo = "incoai/Qwen3.8-27B-DFlash2"
+draft_revision = "015e795645c74b1a0eeef3b570031fb62e769bc5"
+draft_path = "/models/Qwen3.8-27B-DFlash2"
+
+# The customer's own launch flags, apart from the three the contract fixes (--model-path, --host, --port: the
+# contract is 127.0.0.1:8000; theirs was 0.0.0.0:30000) and the draft's path, which is where the image puts it.
+# --enable-cache-report is added because the traffic scores cached input separately and the metric comes from
+# usage.cached_tokens. Precision is untouched: FP8 weights, fp8_e4m3 KV, float32 mamba SSM state.
+#
+# THREE changes, each measured on the H200 NVL (all startup logs from SGLang 0.5.19):
+#
+#   --mamba-full-memory-ratio 11.93 -> 5. At 11.93 the mamba pool took 77.6 GB and the KV pool held 190,544
+#     tokens: below the context limit of 262,144, and below the prompt of 13.4% of this traffic's requests
+#     (9,142 of 68,266, in 225 of 393 sessions), so stock could not pass the 0.99 completion gate at any load.
+#     At 5 the KV pool holds 346,110 tokens (32% over the context limit); mamba keeps 172 slots, 34 requests.
+#   --mem-fraction-static 0.85 -> 0.80. At 0.85 (ratios 4 and 6 tried) capturing the 32,768-token prefill CUDA
+#     graph ran out of memory ("Tried to allocate 1.06 GiB ... 336.50 MiB is free"). At 0.80 it captures, and
+#     13.3 GB stays free once the server is up.
+#   SGLANG_JIT_DEEPGEMM_FAST_WARMUP=1 (reference_env). With --chunked-prefill-size 32768, DeepGEMM's start-up
+#     warmup runs every M from 1 to 65,536 for each of the FP8 GEMM shapes, 2-9 minutes a shape: the server was
+#     still warming after 25 minutes and was killed at the 30-minute launch limit. Fast warmup samples ~3k Ms
+#     (all of 1-1024, then stepped), warmup takes seconds, and the server is up in ~6 minutes, most of it the
+#     prefill graph capture. An M outside the sample JIT-compiles on first use. DeepGEMM stays the FP8 GEMM:
+#     --fp8-gemm-backend cutlass is refused on SM90, flashinfer_trtllm needs SM100, triton runs out of memory
+#     in the same capture.
+#
+# --reasoning-parser / --tool-call-parser do nothing for the scored traffic, which posts /v1/completions
+# with token ids; they are kept because they are part of what the customer runs, and math500 may use chat.
+reference_args = """--trust-remote-code --enable-cache-report \
+--kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.80 --attention-backend flashinfer \
+--chunked-prefill-size 32768 --max-prefill-tokens 32768 --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+--mamba-full-memory-ratio 5 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype float32 \
+--speculative-algorithm DFLASH --speculative-draft-model-path /models/Qwen3.8-27B-DFlash2 \
+--speculative-num-draft-tokens 8"""
+reference_env = { SGLANG_JIT_DEEPGEMM_FAST_WARMUP = "1" }
