@@ -1,4 +1,0 @@
-# Built into /opt/serving-env/venvs/agentx-cc-256k at image build time.
-aiohttp==3.13.2
-transformers==5.17.0
-jinja2==3.1.6

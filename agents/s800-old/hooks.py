@@ -217,7 +217,7 @@ def ceiling_facts():
 
 
 # A workload is driven either open-loop by arrival rate or closed-loop by concurrency, and system.json names
-# whichever its traffic uses: poisson-random-1k commits `request_rate`, agentx-cc-256k commits `concurrency`.
+# whichever its traffic uses: poisson-random-1k commits `request_rate`, agentx-cc-256k-v2 commits `concurrency`.
 # Checking only one of them means the check silently does nothing on half the workloads -- and agentx is the
 # one later experiments run.
 LOAD_KEYS = ("request_rate", "concurrency")

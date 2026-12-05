@@ -1,11 +1,8 @@
 # agentx-cc-256k-v2
 
 Agentic coding traffic: 393 recorded Claude Code sessions replayed against your server at a concurrency you choose.
-You are paid for the tokens you serve; the score is **income per GPU-hour over the traffic window**, as long as the
-SLO holds.
-
-v2 sends exactly what `agentx-cc-256k` sends. It differs in two scoring rules, both stated in
-`/engagement/instruction.md` and both visible in `replay.py`:
+The score is **income per GPU-hour over the traffic window**, subject to the completion gate and any
+enabled faithfulness gate. Latency SLOs are reported by default and become a hard gate only with `SLO_GATE=1`.
 
 - income is divided by the traffic window, a constant -- not by the time to the last completion;
 - a request still running at the drain deadline is cancelled and counts as **failed**, unless it was sent inside

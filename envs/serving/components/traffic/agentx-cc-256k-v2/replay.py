@@ -1,6 +1,6 @@
 """agentx-cc-256k-v2: replay recorded agentic coding sessions against a server and price what it serves.
 
-v2 differs from agentx-cc-256k in how the score is computed, not in what is sent (see "Income" and "Gate"):
+The workload uses these scoring rules (see "Income" and "Gate"):
 the denominator is the traffic window, and a request abandoned at the drain deadline is a failure unless it
 was sent too late to finish. Everything about the load -- sessions, prefixes, timing, requests -- is v1's.
 
@@ -71,7 +71,7 @@ MARKER_TOKENS = 16
 
 
 def log(msg):
-    print(f"[agentx-cc-256k] {msg}", flush=True)
+    print(f"[agentx-cc-256k-v2] {msg}", flush=True)
 
 
 def h64(*parts):
