@@ -65,7 +65,7 @@ At the deadline, nothing the agent reports or leaves running is trusted: the del
 
 ## 🎬 SSD in Action
 
-https://github.com/user-attachments/assets/55db5ec0-ecf7-4926-93bd-a76192242397
+https://github.com/user-attachments/assets/9871712f-9e4a-4eb7-ac81-8c4c68dca234
 
 <div align="center">
 <sub><a href="docs/screencast/screencast.mp4">Download original 1080p MP4</a> · <a href="docs/screencast/screencast.srt">Captions (SRT)</a> · <a href="docs/screencast/README.md">Chapter Guide</a></sub>
