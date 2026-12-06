@@ -39,7 +39,7 @@ At the deadline, nothing the agent reports or leaves running is trusted: the del
   <img src="assets/overview.gif" alt="SSD overview: concurrent GPU inner loop and CPU outer loop with patch preparation and clean-room acceptance grading" width="96%" />
 </p>
 <p align="center">
-  <em><b>SSD architecture.</b> Given a fixed deployment task (model &amp; precision, hardware &amp; engine, agent traffic, token prices &amp; gates, and budget <code>T</code>), the GPU <b>inner loop</b> profiles bottlenecks, chooses the top-ranked candidate from the <b>design manager</b>, builds it, and screens it with a paired <code>quick eval</code> before keeping wins. Beside it on CPUs, the <b>outer loop</b> reads the record, diagnoses missed signals, researches prior art, proposes new designs, prepares patches off the GPU (queued for <code>quick eval</code> first), and can update search policy. After <code>T</code>, the final version is rebuilt in a fresh container and graded on unseen seeds.</em>
+  <em><b>SSD architecture.</b> The GPU <b>inner loop</b> profiles the server, plans its next step, builds, and screens changes with a paired <code>quick eval</code>. The CPU <b>outer loop</b> reads profiles and evaluation results, researches designs, and sends proposals and policy updates to the <b>design manager</b>. When enabled, it can also prepare patches. The inner loop can use available proposals in its next planning step while continuing its current work. At the deadline, the final version is rebuilt in a fresh container and graded on unseen seeds.</em>
 </p>
 
 ---
