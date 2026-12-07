@@ -53,7 +53,7 @@ not get there in time without it:
 - **A design no card holds,** from this profile, this model's and engine's own code and structure, and the field's
   research. This is your main work: many large gains are designs no card holds (a design that uses what is special in
   this model's structure, this hardware's layout or this traffic), and they are the ones the agent is least likely to
-  reach by itself.
+  reach by itself.{{cli:discovery_designer}}
 - **A technique it has not taken, worked through for this engine.** The card it can read in the skills as well as you
   can. Your work is what makes it build the first time: the code path here (file:line), what makes it fail on this
   model and how the design avoids that, its parts in build order.

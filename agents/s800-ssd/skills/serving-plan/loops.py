@@ -14,6 +14,11 @@ numbers say how well a harness drives that loop, and they are what its self-impr
      proposal        where it ranked none, the one it ran first) set the new best on its first traffic run. Every miss
                      is a traffic window, a re-profile and a new choice; a miss the micro-benchmark caught cost minutes.
 
+Beside them, the discoveries: designs no skill card held that were kept or shipped with a credited gain (the design
+manager's `discoveries`), how many were made and how many the agent wrote up (`explore discovery`). A written-up
+discovery becomes a reference card for later engagements (tools/harvest_discoveries.py), so the count says how much an
+engagement added to what the next one can look up.
+
 Self-improvement objective: shorten loop duration so more iterations fit within the budget, increase per-loop
 gain through upfront micro-benchmarking and analysis, and raise the first-proposal hit rate without overfitting to a
 single workload. These three terms compound: log-speedup per hour (`rate` below) scales approximately as
@@ -255,10 +260,28 @@ def metrics(memory, bar=GAIN_BAR, until=None, pauses=None):
                            "engine_worked": worked(engine), "engine_of": len(engine),
                            "caught_at_micro_benchmark": sum(1 for c in judged if c["first"].get("caught_at")),
                            "ranked": sum(1 for c in judged if c["first"].get("ranked"))},
+        "discoveries": discoveries(memory, until),
         "loops": [{"n": c["n"], "minutes": c["minutes"], "improved": c.get("improved"), "speedup": round(c["speedup"], 4) if c.get("speedup") else None,
                    "passes": [f"{p['id']}:{p['design'] or '-'}:{p['kind']}:" + ("paid" if p["paid"] else "gate" if p["gate"] != 1 else "no") for p in c["passes"]],
                    "first": c["first"], "bottleneck": c.get("bottleneck"), "opened": c.get("opened") or [], "stages": c.get("stages")} for c in cs],
     }
+
+
+def discoveries(memory, until=None):
+    """{made, written_up, ids}: the design manager's discoveries (designs no card held that paid) up to `until`."""
+    rows = [d for d in memory.get("discoveries") or [] if isinstance(d, dict)
+            and (until is None or float(d.get("t") or 0) <= until)]
+    return {"made": len(rows), "written_up": sum(1 for d in rows if d.get("writeup")),
+            "ids": [f"{d.get('id')}:{d.get('design')}" for d in rows]}
+
+
+def discoveries_text(m):
+    """The discoveries beside the three numbers; "" with harness.toml's `discoveries` off (S800_DISCOVERIES=0)."""
+    if os.environ.get("S800_DISCOVERIES", "1") == "0":
+        return ""
+    d = m.get("discoveries") or {}
+    return (f"Discoveries (designs no card held that paid): {d.get('made', 0)} made, {d.get('written_up', 0)} written up"
+            + (f" ({', '.join(d['ids'])})" if d.get("ids") else "") + ".")
 
 
 def pct(x):
@@ -273,14 +296,16 @@ def summary(m):
     """One line: the three numbers."""
     lp, sp, fp = m["loop"], m["speedup"], m["first_proposal"]
     if not fp["of"]:
-        return "No loop has a verdict yet: the three numbers start with the first run that tries something."
+        return ("No loop has a verdict yet: the three numbers start with the first run that tries something."
+                + (" " + discoveries_text(m) if (m.get("discoveries") or {}).get("made") and discoveries_text(m) else ""))
     return (f"Loops: {lp['closed']} improvement{'s' if lp['closed'] != 1 else ''} in {lp['passes']} candidate runs"
             + (f", {lp['pass_minutes_median']:g} min a pass" if lp.get("pass_minutes_median") else "")
             + (f", {lp['minutes_median']:g} min a loop (median), {times(lp['speedup_mean'])} a loop" if lp["closed"] else "")
             + (f"; no traffic run in flight {pct(lp['no_traffic_share'])} of the time" if lp.get("no_traffic_share") is not None else "")
             + f". Speedup over the baseline: {times(sp['final'])} now, {times(sp['accumulated'])} averaged over the time so far."
             + f" First proposal worked in {fp['worked']} of {fp['of']} loops ({pct(fp['rate'])})"
-            + (f"; on a changed engine {fp['engine_worked']} of {fp['engine_of']}" if fp["engine_of"] else "") + ".")
+            + (f"; on a changed engine {fp['engine_worked']} of {fp['engine_of']}" if fp["engine_of"] else "") + "."
+            + (" " + discoveries_text(m) if discoveries_text(m) else ""))
 
 
 def render(m):

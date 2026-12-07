@@ -11,6 +11,12 @@
     techniques ... --json                        the same as data (the self-improving process reads this)
     techniques --check [--codebook FILE]         every catalog is well formed; exit 1 and the reasons otherwise
 
+Cards discovered in engagements before this one (designs no card held that paid, promoted after the engagement by
+tools/harvest_discoveries.py) are a store of their own, `discovered/` beside `skills/` (one file a skill,
+`discovered/<skill>.md`, in the same format, each card naming the run it came from on its `sources` line). They are
+listed apart from the skills' own cards, under their own heading, never merged into a skill's list; with harness.toml's
+`discoveries` off they are neither installed nor read.
+
 A skill's page explains a layer. Its catalog (`techniques.md` beside the page, and `techniques-<part>.md` where it is split) is the list of what can be built in that
 layer, one entry a technique, each stating which measured signal it moves. A profile names a loss by its signal
 (`explore map M<k>`, `roofline run M<k>`: `map.decode`, `step.decode_ms`, `kernel.attention`, ...), and the skills are
@@ -27,13 +33,16 @@ An entry, in a catalog:
     - measure: the command that shows it applies to this run, and the number that should move
     - bound: how to compute the most it can give from the profile (the share it acts on, and the part of it that goes)
     - fails: when it does not apply, and how it goes wrong
-    - sources: a paper, repository, pull request or documentation page, by URL; more than one separated by `;`
+    - sources: a paper, repository, pull request or documentation page, by URL; more than one separated by `;`.
+                 A discovered card (below) names the run it was discovered in, instead or beside:
+                 `discovered in <run key> (seen once)`
 
     ```bash
     # optional: the smallest script that checks or measures it
     ```
 """
 import argparse
+import collections
 import json
 import os
 import re
@@ -45,6 +54,22 @@ FIELDS = ("signals", "stage", "mechanism", "where", "measure", "bound", "fails",
 STAGES = ("decode", "prefill", "cache", "queue", "memory", "host", "any")
 NAME = "techniques*.md"          # a skill's catalog; a long one may be split (techniques-<part>.md), one file a CLI can load whole
 FIELD = re.compile(r"^- (\w+):\s*(.*)$")
+# The provenance of a card promoted from a discovery (tools/harvest_discoveries.py): the run key it was found in.
+PROVENANCE = re.compile(r"\bdiscovered in `?[a-z0-9][a-z0-9.-]*_[a-z0-9][a-z0-9.-]*_\d{8}-\d{6}(?:-\d+)?`?")
+
+
+DISCOVERED_HEADING = "Discovered in earlier engagements"     # the heading the discovered cards are listed under
+
+
+def discovered_dirs():
+    """Where the discovered cards are: named (TECHNIQUES_DISCOVERED), or `discovered/` beside each skills root (installed:
+    the root's discovered/; in S800's source tree, the adapter's). None with discoveries off (S800_DISCOVERIES=0)."""
+    if os.environ.get("S800_DISCOVERIES", "1") == "0":
+        return []
+    named = os.environ.get("TECHNIQUES_DISCOVERED")
+    if named is not None:
+        return [Path(p) for p in named.split(os.pathsep) if p]
+    return [r.parent / "discovered" for r in roots() if (r.parent / "discovered").is_dir()]
 
 
 def roots():
@@ -88,10 +113,15 @@ def parse(path):
 
 
 def load():
+    """The skills' own cards, then the discovered ones (each marked `discovered`, its skill the file's name)."""
     out = []
     for root in roots():
         for path in sorted(root.glob(f"*/{NAME}")):
             out += parse(path)
+    for d in discovered_dirs():
+        for path in sorted(d.glob("serving-*.md")):
+            for e in parse(path):
+                out.append({**e, "skill": path.stem, "discovered": True})
     return out
 
 
@@ -107,11 +137,22 @@ def matches(e, a):
 
 
 def line_of(e):
-    return f"{e['name']}  [{e['skill']}; {e['stage']}; {', '.join(e['signals'][:3])}]\n    {e['mechanism'][:230]}\n    {e['file']}:{e['line']}"
+    return f"{e['name']}  [{e['skill']}{'; discovered' if e.get('discovered') else ''}; {e['stage']}; {', '.join(e['signals'][:3])}]\n    {e['mechanism'][:230]}\n    {e['file']}:{e['line']}"
+
+
+def lines_apart(found):
+    """The skills' own cards, then the discovered ones under their own heading: never one list."""
+    own = [e for e in found if not e.get("discovered")]
+    found_here = [e for e in found if e.get("discovered")]
+    out = [line_of(e) for e in own]
+    if found_here:
+        out += ["", f"{DISCOVERED_HEADING} (kept apart from the skills' cards; each a reference from the run its `sources` names):"]
+        out += [line_of(e) for e in found_here]
+    return out
 
 
 def whole(e):
-    rows = [f"## {e['name']}  ({e['skill']})"] + [f"- {f}: {', '.join(e[f]) if f == 'signals' else e[f]}" for f in FIELDS]
+    rows = [f"## {e['name']}  ({e['skill']}{', discovered: a reference from the run its sources name' if e.get('discovered') else ''})"] + [f"- {f}: {', '.join(e[f]) if f == 'signals' else e[f]}" for f in FIELDS]
     return "\n".join(rows + ([e["script"]] if e["script"] else []) + [f"({e['file']}:{e['line']})"])
 
 
@@ -124,6 +165,7 @@ def known_signals(path):
 
 def check(entries, codebook):
     known = known_signals(codebook) if codebook else set()
+    known_skills = {e["skill"] for e in entries if not e.get("discovered")}
     bad, seen = [], set()
     for e in entries:
         at = f"{e['file']}:{e['line']} ({e['name']})"
@@ -134,11 +176,15 @@ def check(entries, codebook):
             bad.append(f"{at}: stage `{e['stage']}` is not one of {', '.join(STAGES)}")
         if known:
             bad += [f"{at}: `{s}` is not a signal of the codebook" for s in e["signals"] if s not in known]
-        if e["sources"] and not re.search(r"https?://\S+", e["sources"]):
-            bad.append(f"{at}: `sources` names no URL")
-        if (e["skill"], e["name"].lower()) in seen:
-            bad.append(f"{at}: a second entry of this name in the skill")
-        seen.add((e["skill"], e["name"].lower()))
+        if e["sources"] and not re.search(r"https?://\S+", e["sources"]) and not (e.get("discovered") and PROVENANCE.search(e["sources"])):
+            bad.append(f"{at}: `sources` names no URL (or, for a promoted discovery, the run it was discovered in)")
+        if e.get("discovered") and not PROVENANCE.search(e["sources"] or ""):
+            bad.append(f"{at}: a discovered card names the run it was discovered in on its `sources` line (`discovered in <run key>`)")
+        if e.get("discovered") and known_skills and e["skill"] not in known_skills:
+            bad.append(f"{at}: discovered/{e['skill']}.md is named after no skill with a catalog")
+        if (e["skill"], e["name"].lower(), bool(e.get("discovered"))) in seen:
+            bad.append(f"{at}: a second entry of this name in the {'discovered store' if e.get('discovered') else 'skill'}")
+        seen.add((e["skill"], e["name"].lower(), bool(e.get("discovered"))))
     return bad
 
 
@@ -156,13 +202,17 @@ def main():
     if a.check:
         codebook = a.codebook or next((str(r / "serving-plan" / "codebook.json") for r in roots() if (r / "serving-plan" / "codebook.json").is_file()), "")
         bad = check(entries, codebook)
-        print("\n".join(bad) if bad else f"{len(entries)} techniques in {len({e['file'] for e in entries})} catalogs: well formed")
+        n = sum(1 for e in entries if e.get("discovered"))
+        print("\n".join(bad) if bad else f"{len(entries) - n} techniques in {len({e['file'] for e in entries if not e.get('discovered')})} catalogs"
+              + (f" and {n} discovered card(s) in {len({e['file'] for e in entries if e.get('discovered')})} file(s)" if n else "")
+              + ": well formed")
         return 1 if bad else 0
     if a.words and a.words[0] == "show":
         want = " ".join(a.words[1:]).lower()
         found = [e for e in entries if e["name"].lower() == want] or [e for e in entries if want and want in e["name"].lower()]
         if not found:
             sys.exit(f"techniques: no entry named like `{want}`. `techniques {want}` searches the text.")
+        found = [e for e in found if not e.get("discovered")] + [e for e in found if e.get("discovered")]
         print(json.dumps(found, indent=1) if a.json else "\n\n".join(whole(e) for e in found[:5]))
         return 0
     if not (a.words or a.signal or a.stage or a.skill):
@@ -173,11 +223,16 @@ def main():
             print("techniques: no catalog is installed (a skill's techniques.md).")
             return 0
         by_skill, by_stage = {}, {}
+        apart = [e for e in entries if e.get("discovered")]
+        entries = [e for e in entries if not e.get("discovered")]
         for e in entries:
             by_skill[e["skill"]] = by_skill.get(e["skill"], 0) + 1
             by_stage[e["stage"]] = by_stage.get(e["stage"], 0) + 1
         print(f"{len(entries)} techniques. By skill: " + ", ".join(f"{k} {v}" for k, v in sorted(by_skill.items())) + ".")
         print("By stage: " + ", ".join(f"{k} {v}" for k, v in sorted(by_stage.items(), key=lambda kv: -kv[1])) + ".")
+        if apart:
+            print(f"{DISCOVERED_HEADING}, listed apart: {len(apart)} card(s) ("
+                  + ", ".join(f"{k} {v}" for k, v in sorted(collections.Counter(e['skill'] for e in apart).items())) + ").")
         print("Look one up by the loss your profile names: `techniques --signal map.decode`, `--stage prefill`, words, or `show NAME`.")
         return 0
     found = [e for e in entries if matches(e, a)]
@@ -187,7 +242,7 @@ def main():
         print("techniques: nothing catalogued matches. Widen it (`--stage`, fewer words), or it is not in a catalog yet: search the "
               "field (`refs grep`, `prsearch search`) and file what you find with its source.")
     else:
-        print("\n".join(line_of(e) for e in found))
+        print("\n".join(lines_apart(found)))
         print(f"\n{len(found)} entries. `techniques show NAME` prints one whole. The `measure` line of an entry says whether it applies to your run.")
     return 0
 

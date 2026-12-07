@@ -81,7 +81,7 @@ POLICY = "skills/serving-plan/policy.toml"       # the harness's policy (revise.
 OFFERS = "skills/serving-plan/offers.json"       # the outer loop's designs (explore offer -> pipeline -> first_principles/evolver.py)
 PASS_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
             "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_EXTRA_BODY",
-            "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "S800_DISCOVERIES")
 
 
 # Restrict environment variables passed to Hermit's Evolver (`sandbox.env` / `sandbox.evolver.env`) so credential

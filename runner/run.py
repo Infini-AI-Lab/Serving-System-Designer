@@ -1523,7 +1523,78 @@ def finish_run(sb, env, record, run_dir, backend=None):
                 save(record, run_dir)
         except Exception as e:  # noqa: BLE001
             log(f"could not release snapshots: {e}")
+    if record.get("phase") == "done":                  # finished and its records synced: draft what it can teach
+        harvest_run(run_dir, record)
     log(f"done: {run_dir}")
+
+
+# After a finished run, its records are drafted into lessons for an operator to edit and promote: the mistakes
+# (tools/harvest_negatives.py) and the designs no skill card held that paid (tools/harvest_discoveries.py). Both write
+# drafts under runs/_harvest/ only; nothing reaches a harness until an operator runs `--promote`.
+HARVEST_TOOLS = (("negatives", "harvest_negatives.py"), ("discoveries", "harvest_discoveries.py"))
+HARVEST_TIMEOUT_S = 900
+NOT_ENGAGEMENTS = ("smoke", "aborted")
+
+
+def harvest_plan(record, agents=None):
+    """([the harvests to run], [why each one left out is left out]) for a run record. Nothing for a run that is not
+    finished, a smoke or aborted run, one whose budget was overridden below the standard (the tools' own rule), one
+    started with --no-harvest, or one whose harness keeps no records (agents/<name>/adapter/records). The discoveries
+    only for a harness that has a discovered store (method.json `discovered`) and whose frozen config did not turn
+    `discoveries` off."""
+    agents = Path(agents or REPO / "agents")
+    if record.get("phase") != "done":
+        return [], ["the run did not finish"]
+    if record.get("no_harvest"):
+        return [], ["the run was started with --no-harvest"]
+    if (record.get("tag") or "") in NOT_ENGAGEMENTS:
+        return [], [f"the run is tagged {record['tag']}: it is no engagement"]
+    override = record.get("budget_override_min")
+    if override and override < run_names.STANDARD_MIN_MINUTES:
+        return [], [f"its budget was overridden to {override:g} min, under the standard {run_names.STANDARD_MIN_MINUTES} min"]
+    name = Path(str(record.get("agent_dir") or record.get("agent") or "")).name
+    home = agents / name
+    if not name or not (home / "adapter" / "records").is_dir():
+        return [], [f"the harness {name or '?'} keeps no records (adapter/records)"]
+    plan, skipped = ["negatives"], []
+    try:
+        has_store = bool(json.loads((home / "method.json").read_text()).get("discovered"))
+    except (OSError, ValueError):
+        has_store = False
+    frozen = record.get("agent_config") if isinstance(record.get("agent_config"), dict) else {}
+    if not has_store:
+        skipped.append(f"discoveries: the harness {name} has no discovered store")
+    elif str(frozen.get("discoveries", True)).lower() in ("false", "0"):
+        skipped.append("discoveries: the run's config had `discoveries` off")
+    else:
+        plan.append("discoveries")
+    return plan, skipped
+
+
+def harvest_run(run_dir, record):
+    """Run the harvests harvest_plan names on a finished run. A failed or slow harvest is logged and never fails the run."""
+    try:
+        plan, skipped = harvest_plan(record)
+        for why in skipped:
+            log(f"harvest: skipped: {why}")
+        name = Path(str(record.get("agent_dir") or record.get("agent") or "")).name
+        for kind, tool in HARVEST_TOOLS:
+            if kind not in plan:
+                continue
+            calls = [[str(run_dir)]] + ([["--retire"]] if kind == "negatives" else [])
+            for argv in calls:
+                try:
+                    r = subprocess.run([sys.executable, str(REPO / "tools" / tool), "--agent", name, *argv], cwd=REPO,
+                                       capture_output=True, text=True, timeout=HARVEST_TIMEOUT_S)
+                    out = (r.stdout + r.stderr).strip()
+                    if argv == ["--retire"] and out == "no retirement proposals":
+                        continue
+                    log(f"harvest {kind}{' --retire' if argv == ['--retire'] else ''}"
+                        + (f" (exit {r.returncode})" if r.returncode else "") + (f":\n{out[-2000:]}" if out else ""))
+                except Exception as e:  # noqa: BLE001  a harvest never fails the run
+                    log(f"harvest {kind} failed: {e}")
+    except Exception as e:  # noqa: BLE001
+        log(f"harvest failed: {e}")
 
 
 REOPEN_SET_ASIDE = ("finish.json", "final", "acceptance")   # under /engagement: the finish, its snapshot, its grading
@@ -1625,9 +1696,13 @@ def resume_main(argv):
     ap.add_argument("--patch-base", help="with --patch-file: the commit each file in the sandbox must match (sha), else nothing is patched")
     ap.add_argument("--patch-rev", help="with --patch-file: the commit (or branch) whose version is put in")
     ap.add_argument("--patch-why", default="", help="with --patch-file: why, for the note and the record")
+    ap.add_argument("--no-harvest", action="store_true", help="draft no negative examples or discoveries when the run "
+                    "finishes (tools/harvest_negatives.py, tools/harvest_discoveries.py); kept in run.json for later resumes")
     args = ap.parse_args(argv)
     run_dir = RUNS / args.run_id
     record = json.loads((run_dir / "run.json").read_text())
+    if args.no_harvest:
+        record["no_harvest"] = True
     patch = hotpatch_plan(record, args) if args.patch_file else None
     if record.get("phase") == "done":
         sys.exit(f"{args.run_id} already finished (reward "
@@ -1899,6 +1974,10 @@ def main():
                     "default), smoke, continuous, gate, hermit, ...; --minutes under 240 without a tag makes it smoke")
     ap.add_argument("--seed-workspace", metavar="DIR", help="start with DIR's files in /workspace (an episode from a given "
                     "system: evaluation_results/episodes.py); a fresh start only")
+    ap.add_argument("--no-harvest", action="store_true",
+                    help="draft no negative examples or discoveries after the run finishes (by default a finished run's "
+                         "records are drafted into runs/_harvest/ by tools/harvest_negatives.py and tools/harvest_discoveries.py "
+                         "for an operator to promote); the runs of one experiment grid must not feed each other")
     ap.add_argument("--allow-local-task", action="store_true",
                     help="run a task from a local build (SERVING_ENV_LOCAL_TASKS) instead of its dataset entry -- for "
                          "tasks composed in the UI; recorded in run.json")
@@ -1932,6 +2011,8 @@ def main():
               # record_runs.py puts a run in the results CSVs only untagged and on the task's own budget
               "tag": args.tag or ("smoke" if args.minutes and args.minutes < run_names.STANDARD_MIN_MINUTES else ""),
               "budget_override_min": args.minutes}
+    if args.no_harvest:
+        record["no_harvest"] = True
     if args.seed_workspace:
         seed = Path(args.seed_workspace).resolve()
         if not seed.is_dir():

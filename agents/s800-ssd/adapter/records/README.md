@@ -18,14 +18,16 @@ through or a gain to expect, and a design no entry holds is as valid. Every numb
 run the entry names (`seen`), never a graded result, and never an expectation for the task in front of you. The records
 may name the runs they come from, since they are records; the skill pages name no task and no run (skill_lint.py).
 
-**How it grows.** After an engagement, `evaluation_results/harvest_negatives.py --agent s800-ssd RUN` drafts candidate
+**How it grows.** After an engagement, `tools/harvest_negatives.py --agent s800-ssd RUN` drafts candidate
 mistakes and process findings from the run's own records, an operator edits them, and `--promote` adds them to
 negatives.md (a pattern seen in a second run becomes a row of patterns.md, a mistake seen twice a row of failures.md).
 `evaluation_results/continuous.py` proposes deltas to these pages from training runs like any other asset. The outer
 loop may add to the records during an engagement (they are on its surface, hermit/stream.py), and the examples it adds
 to a page while it runs (`## Examples from this engagement`) are moved here after the engagement (hermit/promote.py),
-each naming the engagement. An operator moves an example here, not onto a page, when a review finds one: the pages
-keep only the pattern and the measurement that shows it, with a pointer here where useful.
+each naming the engagement. A design no card held that paid (a discovery, `explore discoveries`) is drafted after
+the engagement by `tools/harvest_discoveries.py RUN` as a generic card for the discovered store (`adapter/discovered/`,
+apart from the skills' catalogs) and an entry here with its numbers; `--promote` adds both. An operator moves an
+example here, not onto a page, when a review finds one: the pages keep only the pattern and the measurement that shows it, with a pointer here where useful.
 
 **Where it is.** In S800's source, `agents/s800-ssd/adapter/records/` (a part of the Hermit adapter). Installed, the
 root's `records/`, beside `skills/` (agents/_lib/cli/install_method.py, method.json's `records`); `explore` finds it

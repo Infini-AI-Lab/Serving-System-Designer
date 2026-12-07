@@ -25,4 +25,7 @@ structure:
   fixed:
     - exports.yaml
     - README.md
+    # discovered/: cards promoted from earlier engagements' discoveries, installed at the root's discovered/ while
+    # harness.toml's `discoveries` is on; only tools/harvest_discoveries.py --promote writes them
+    - discovered/*.md
 check: .hermit/check.py:check

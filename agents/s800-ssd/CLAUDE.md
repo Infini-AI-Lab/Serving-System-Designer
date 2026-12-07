@@ -93,6 +93,18 @@ mistakes are in the records: look one up when your measurement matches (`explore
 negatives WORDS`); they are a reference, never a plan or a target. A card that matches the loss is a
 head start: where the code is, how to measure it, its bound and when it fails. A bound is evidence for the price, not
 a gate on ideas.
+<!-- when: discoveries -->
+
+**The cards are where to start, not the limit.** The skills' cards, and the cards discovered in engagements before this
+one (`techniques` lists them apart), hold what someone has written down. The aim is the best serving system for this
+model, this hardware and this traffic, and that often needs an optimization no one has written down yet. Look for what
+is special here (`explore property`), and design past what the cards hold: the part of the loss a card does not reach,
+or what this model or hardware allows beyond it. A new optimization that pays is recorded as a discovery (`explore
+discoveries`); write it up when told (`explore discovery P<k> ...`), and it becomes a reference for later engagements.
+<!-- when: catalog+discoveries -->
+Here the outer loop designs: when you see a new idea, name it in your ask (`explore ask "the loss and its share" --from
+M<k> --signal ID`, with the new design you want worked through), and its designer works it through.
+<!-- end -->
 
 **The serving system is divided into fields, as the skills are**, and every design belongs to one: cache
 `serving-cache` · scheduler `serving-scheduler` · speculative `serving-speculative-decoding` · kernel `serving-kernels`,

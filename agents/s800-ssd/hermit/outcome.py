@@ -10,13 +10,16 @@ outcome.
   --start      the copy made when the engagement began ($AGENT_LOGS/hermit/copy), for the list of what changed
   --stream     the Hermit stream's directory ($AGENT_LOGS/hermit), for its revisions and updates
   --always-on  the always-on file this run was given
+  --explore    the design manager's store (default: $TASK_WORKDIR/explore), for the engagement's numbers in CHANGES.md:
+               the three numbers (`explore loops`) and, beside them, the discoveries made and written up
 
 What it writes: a Hermit adapter, laid out as agents/s800-ssd/adapter is, and the record of how it came about:
   ADAPTER.md, skills/, agents/   the adapter's learnable files as the run left them
   .hermit/, exports.yaml         the adapter's fixed part (the manifest, the check, the learner's guide)
   always-on.md       the always-on file the agent was given (S800's fixed rules, with ADAPTER.md composed in)
   changes.patch      a unified diff of every page and setting against the copy the run began with
-  CHANGES.md         the revisions (what changed, why, from which records, what followed) and every update step
+  CHANGES.md         the engagement's numbers (the three, and the discoveries made and written up), the revisions (what
+                     changed, why, from which records, what followed) and every update step
   README.md          what this directory is and how the next engagement can start from it
 
 It is called when the engagement starts (so a run without the stream, or one cut off, still has its S800 saved) and
@@ -86,7 +89,30 @@ def installs_of(stream):
     return installed, relaid, refused
 
 
-def save(live, out, start=None, stream=None, always_on=None):
+def numbers_of(explore):
+    """Lines for CHANGES.md: the three numbers the harness is judged by and the discoveries (designs no card held that
+    paid, made and written up), read from the design manager's memory (skills/serving-plan/loops.py). [] without one."""
+    import os
+    explore = Path(explore) if explore else Path(os.environ.get("TASK_WORKDIR", "/workspace")) / "explore"
+    try:
+        memory = json.loads((explore / "memory.json").read_text())
+    except (OSError, ValueError):
+        return []
+    try:
+        sys.path.insert(0, str(HERE.parent / "skills" / "serving-plan"))
+        import loops
+        m = loops.metrics(memory)
+        d = m.get("discoveries") or {}
+        found = ([f"Discoveries: {d.get('made', 0)} made, {d.get('written_up', 0)} written up"
+                  + (f" ({', '.join(d['ids'])})" if d.get("ids") else "") + ". A written-up discovery is drafted into a reference "
+                  "card after the engagement (tools/harvest_discoveries.py).", ""]
+                 if os.environ.get("S800_DISCOVERIES", "1") != "0" else [])
+        return ["## The engagement's numbers", "", loops.summary(m), ""] + found
+    except Exception as e:  # noqa: BLE001  the numbers never cost the outcome
+        return ["## The engagement's numbers", "", f"(not read: {type(e).__name__}: {e})", ""]
+
+
+def save(live, out, start=None, stream=None, always_on=None, explore=None):
     out = Path(out)
     files = collect(live)
     tmp = out.with_name(out.name + ".new")
@@ -126,6 +152,7 @@ def save(live, out, start=None, stream=None, always_on=None):
              f"Saved {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}. "
              + (f"{len(changed)} of {len(files)} files differ from the copy the engagement began with "
                 f"(`changes.patch`)." if start else "No starting copy was given: the files are as the run left them."), ""]
+    lines += numbers_of(explore)
     if changed:
         lines += ["## Files", ""] + [f"- `{rel}`" for rel in changed] + [""]
     if revisions:
@@ -185,8 +212,9 @@ def main():
     ap.add_argument("--start")
     ap.add_argument("--stream")
     ap.add_argument("--always-on")
+    ap.add_argument("--explore")
     a = ap.parse_args()
-    files, changed, steps = save(a.live, a.out, a.start, a.stream, a.always_on)
+    files, changed, steps = save(a.live, a.out, a.start, a.stream, a.always_on, a.explore)
     print(f"{a.out}: {files} files, {changed} changed since the start, {steps} revisions")
 
 

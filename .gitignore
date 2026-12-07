@@ -1,5 +1,8 @@
 # Run artifacts: transcripts, deliverables, acceptance results
 runs/
+# tools/harvest_negatives.py and tools/harvest_discoveries.py drafts and ledger: an operator's working copies, never
+# committed (what --promote writes into agents/*/adapter/ is)
+runs/_harvest/
 # Runner logs and local calibration output
 logs/
 calibration/

@@ -95,7 +95,8 @@ def save(out, rows):
 
 
 def base_env(params):
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "S800_DESIGN_SOURCE") or k in PASS_ENV
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "S800_DESIGN_SOURCE",
+                                                         "S800_DISCOVERIES") or k in PASS_ENV
            or k.startswith(("TASK_", "SE_"))}
     env.setdefault("TASK_WORKDIR", str(params.get("workspace") or "/workspace"))
     if params.get("engine"):
@@ -242,6 +243,21 @@ def held_page(params):
     rows += [f"{o['id']} [{state(o['id'])}] {o.get('title', '')[:110]}" for o in memory.get("offers") or []
              if isinstance(o, dict) and o.get("id") and o["id"] not in taken]
     return "\n".join(rows)
+
+
+def discoveries_on():
+    """harness.toml's `discoveries` (run.sh's S800_DISCOVERIES, passed to the stream): on unless it is 0."""
+    return os.environ.get("S800_DISCOVERIES", "1") != "0"
+
+
+def discovery_prompt():
+    """The designer's clause on designing past the cards, with discoveries on; "" with them off (the prompt as before)."""
+    if not discoveries_on():
+        return ""
+    return (" A card is where to start, not the limit: when a card already covers the binding loss, also look for what it "
+            "misses here, the part of the loss it does not reach or what this model or hardware allows beyond it. A design no "
+            "card holds that pays is recorded as a discovery (`explore discoveries`); discoveries count among the outer "
+            "loop's results, beside the three numbers, and each becomes a reference for later engagements.")
 
 
 def offers_flow():
@@ -877,7 +893,8 @@ def start_designer(params, out, until, sources="", ask=None, why="", scout_repor
                   "profile (`explore map`, `roofline run`) and the benchmarks on record; then this engine's code on the loss's path and the "
                   "research: the code that exists (`refs grep`, `prsearch`), papers and reports (arXiv, WebSearch, WebFetch), each before "
                   "the candidate it bears on. The skills' cards (`techniques --signal ID`) are a reference to look up where one matches the "
-                  "loss, not the space of designs: a design no card holds is as valid, and is most of your work. Earlier engagements' examples "
+                  "loss, not the space of designs: a design no card holds is as valid, and is most of your work." + discovery_prompt()
+                  + " Earlier engagements' examples "
                   "and mistakes are in the records, a reference looked up when this profile's measurement matches one (`explore examples "
                   "--signal ID`, `explore negatives WORDS`), never a design to repeat or a gain to expect. Split the loss before you choose what to answer, and cover its largest part by its share, in "
                   "whatever field it lies, not only the field the ask or the signal names: when the GPU is busy for only part of a step or the "

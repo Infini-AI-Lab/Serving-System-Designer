@@ -33,6 +33,7 @@ It reads records only: no model, no GPU. A frozen run has no controller rows.
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -171,6 +172,9 @@ def page(r):
                 + (", ".join(f"{int(k) // 60} h {v:.2f}x" for k, v in (sp.get('at_min') or {}).items()) or "no two-hour mark yet") + " |",
                 f"| the first proposal | worked in {fp['worked']} of {fp['of']} loops ({'-' if fp['rate'] is None else format(fp['rate'], '.0%')}); on a changed engine "
                 f"{fp['engine_worked']} of {fp['engine_of']}; {fp['ranked']} ranked by the agent, {fp['caught_at_micro_benchmark']} misses caught at a micro-benchmark |",
+                *([f"| the discoveries | {(n.get('discoveries') or {}).get('made', 0)} made (designs no card held that paid), "
+                   f"{(n.get('discoveries') or {}).get('written_up', 0)} written up |"]
+                  if (n.get("discoveries") or {}).get("made") or os.environ.get("S800_DISCOVERIES", "1") != "0" else []),
                 "", "```", n["table"], "```", ""]
     out += ["## The search", "", f"{s['main_benchmarks']} main benchmarks; best valid development result {s['best_valid_income']} on the search's own seed ({s.get('seed')})"
             + ("; on other traffic, not comparable with it: " + ", ".join(f"{k} {v}" for k, v in s["other_seeds"].items()) if s.get("other_seeds") else "") + ".", "",

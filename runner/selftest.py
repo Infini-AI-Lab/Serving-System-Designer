@@ -553,6 +553,27 @@ def main():
     check("...and a short run id keeps its label and tag as they were",
           local_docker._snapshot_names("selftest-local") == ("selftest-local", "selftest-local"))
 
+    # After a finished run, both harvests draft its lessons (tools/harvest_*.py); never for a run that is no engagement.
+    done = {"phase": "done", "tag": "", "agent_dir": "agents/s800-ssd", "agent_config": {}, "budget_override_min": None}
+    check("a finished run of a harness with records is harvested for its negatives and its discoveries",
+          R.harvest_plan(done)[0] == ["negatives", "discoveries"], str(R.harvest_plan(done)))
+    check("...but not its discoveries when its frozen config had them off",
+          R.harvest_plan({**done, "agent_config": {"discoveries": False}})[0] == ["negatives"])
+    for change, what in (({"tag": "smoke"}, "a smoke run"), ({"tag": "aborted"}, "an aborted run"),
+                         ({"budget_override_min": 30}, "a run whose budget was overridden below the standard"),
+                         ({"no_harvest": True}, "a run started with --no-harvest"), ({"phase": "interrupted"}, "an unfinished run"),
+                         ({"agent_dir": "agents/claude-code"}, "a harness that keeps no records")):
+        check(f"...and nothing for {what}", R.harvest_plan({**done, **change})[0] == [], str(R.harvest_plan({**done, **change})))
+    logged = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        real_run, real_log = R.subprocess.run, R.log
+        R.subprocess.run, R.log = (lambda *a, **k: (_ for _ in ()).throw(OSError("boom"))), logged.append
+        try:
+            R.harvest_run(Path("/nonexistent"), done)
+        finally:
+            R.subprocess.run, R.log = real_run, real_log
+    check("a harvest that fails is logged and never fails the run", any("failed" in x for x in logged), str(logged))
+
     print()
     if FAILED:
         print(f"FAILED: {len(FAILED)}")

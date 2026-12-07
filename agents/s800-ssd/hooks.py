@@ -1644,9 +1644,12 @@ def finish_open_note(st):
     if not fs or time.time() < fs:
         return ""
     st["finish_open_told"] = time.time()
+    # Once, beside it: the discoveries (designs no card held that paid) not written up yet. A note, never a gate.
+    found = explore("discoveries", "--finish-note", timeout=20)
     return (f"The finish phase is open (since {time.strftime('%H:%M UTC', time.gmtime(fs))}; the deadline is "
             f"{time.strftime('%H:%M UTC', time.gmtime(deadline()))}): validate what ships once, full window, on a fresh serve.sh, "
-            f"run the tests on it unless they passed on this launch and engine, write REPORT.md, and deliver.")
+            f"run the tests on it unless they passed on this launch and engine, write REPORT.md, and deliver."
+            + (f"\n{found}" if found else ""))
 
 
 STALL_S = 1200                 # no call that did something, and no subagent writing, for this long while the GPUs sit idle

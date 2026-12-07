@@ -48,6 +48,9 @@ Reading and changing it by script, not from memory:
     explore bench P7 --moves decode=0.9 --from LOG    a candidate's micro-benchmark, priced as income on the newest run's traffic
                                                       (--says go|no-go --number "before -> after" when nothing can be priced)
     explore loops [--json]      every loop so far and the three numbers: the loop, the speedup, the first proposal
+    explore discovery P7 --mechanism "..." --applies-when "..." --measure "..." --fails "..."
+                                write up a discovery: a design no card holds that was kept or shipped with a credited
+                                gain; it becomes a reference for later engagements (`explore discoveries` lists them)
     explore edit F3 --text "..." --why "..."     correct a record (text, cause, design, topic) or a design (title,
                                 layer, gain, basis, next, mechanism) in place; the old value stays in the journal
     explore delete I4 --why "..."                a record that was wrong; a design only before it has a run
@@ -878,12 +881,17 @@ def cmd_stack(args):
                     sys.exit('Refused: moving the stack\'s reference seed reorders every step; say why: --why "..."')
                 mem["stack_seed"] = str(args.seed)
                 journal(mem, "stack", action="seed", seed=str(args.seed), why=args.change_reason)
-    st = stack(load())
+    if args.md:
+        with memory() as mem:              # the discoveries are brought up to date for REPORT.md
+            with contextlib.suppress(Exception):
+                sync_discoveries(mem, force=True)
+    mem = load()
+    st = stack(mem)
     if not st:
         return print("No counted run yet: the stack starts at the baseline.")
     if args.json:
         return print(json.dumps(st, indent=1))
-    print(stack_md(st) if args.md else "\n".join(stack_lines(st)))
+    print(stack_md(st) + discoveries_md(mem) if args.md else "\n".join(stack_lines(st)))
     if not args.md:
         print(f"\n{STACK_MD} and {STACK_SVG} hold the table and the chart for REPORT.md.")
 
@@ -894,7 +902,8 @@ def write_views(mem):
     try:
         st = stack(mem)
         for path, text in ((PLAN_MD, plan(mem, True)), (PLAN_JSON, json.dumps(status(mem), indent=1)),
-                           (STACK_MD, stack_md(st) if st else "No counted run yet."), (STACK_SVG, stack_svg(st) if st else "")):
+                           (STACK_MD, stack_md(st) + discoveries_md(mem) if st else "No counted run yet."),
+                           (STACK_SVG, stack_svg(st) if st else "")):
             tmp = path.with_suffix(".tmp")
             tmp.write_text(text + "\n")
             os.replace(tmp, path)
@@ -5128,6 +5137,8 @@ def line_text(state):
                 + (f" and {len(u) - 4} more" if len(u) > 4 else "") + "."
                 + (f" `explore build {u[0]['id']} --by {u[0]['by']}` gives its worktree, its brief and the call that starts its builder in the background."
                    if state["slots_free"] else " Every builder place is taken."))
+    if not u and not b and not state["waiting"] and design_new_line():
+        out += " Nothing open is left to build. " + design_new_line()
     for x in (state.get("rework") or [])[:2]:
         out += (f" {x['id']} lost on {x['run']} while its {x['part']} part paid: a defect to fix, not its verdict"
                 + (f" (`explore build {x['id']} --by {x['by']} --why \"fix what took {x['part']}'s gain back on {x['run']}\"`)." if state["slots_free"] else "."))
@@ -6712,6 +6723,7 @@ def stream_news(mem):
     said = review_news(mem) + revision_news(mem) + horizon_news(mem)
     pool_note(mem)
     said += [x for x in (readings_announcement(mem), offers_announcement(mem), prepared_announcement(mem), reminder_once(mem)) if x]
+    said += discovery_news(mem)
     news_kept(said)
     return said
 
@@ -6950,7 +6962,8 @@ def review_ask(mem, newest, why):
     mod, run = cli()
     call = (mod.vocab(run, "subagent_call", name="reviewer", description="review", prompt=prompt) if mod and run else
             f'Agent(subagent_type="reviewer", run_in_background=true, description="review", prompt="{prompt}")')
-    return f"Reviewer due ({why}): start it in the background and carry on; it reads the record and files a short verdict. {call}"
+    return (f"Reviewer due ({why}): start it in the background and carry on; it reads the record and files a short verdict. {call}"
+            + (f"\n{design_new_line()}" if design_new_line() else ""))
 
 
 def review_text(mem):
@@ -7103,10 +7116,18 @@ def cmd_catalog(args):
         ts = techniques_json("--signal", signal) if signal else techniques_json("--skill", search_policy.SKILL_BY_LAYER.get(field, ""))
         if signal and field:
             ts = [t for t in ts if search_policy.LAYER_BY_SKILL.get(t.get("skill")) == field]
+        found_here = [t for t in ts if t.get("discovered")]
+        ts = [t for t in ts if not t.get("discovered")]
         print(f"The skills' technique cards for {signal or field}, a reference: {len(ts)}.")
         for t in ts[:12]:
             print(f"  [{t.get('skill')}] {t.get('name')}: {' '.join(str(t.get('bound') or '').split())[:110]}")
-        if ts:
+        if found_here:
+            print(f"{DISCOVERED_HEADING} (kept apart from the skills' cards; each a reference from the run its sources name): {len(found_here)}.")
+            for t in found_here[:8]:
+                print(f"  [{t.get('skill')}] {t.get('name')}: {' '.join(str(t.get('bound') or '').split())[:110]}")
+        if cards_start_line():
+            print(cards_start_line())
+        if ts or found_here:
             print("`techniques show \"NAME\"` shows one whole. " + ("They are a reference the outer loop's designer looks up when one "
                   "matches, beside the newest profile, this engine's code and the field's research: to have one worked through for the "
                   "loss you measured, `explore ask \"NAME: the loss and its share\" --from M<k> --signal ID`."
@@ -10908,6 +10929,310 @@ def cmd_gate(args):
                + '\nChoose one and plan the run: explore work P<k> --try "what this run changes" --runs 1')
 
 
+# ---- discoveries: a design no skill card holds that paid ---------------------------------------------------------------
+# A design kept (a stack step credited to it alone) or shipped (`close --verdict shipped`) with a credited gain is a
+# discovery when no card holds it: the agent's own design, an offer that names no technique, or one whose technique is
+# no card of the techniques index (a name check, one name held in the other). It is recorded in memory (`discoveries`,
+# D<k>) with the gain credited over its same-seed, same-load parent, the signal it moved, its code and its launch flags;
+# the agent is told once, as a note, never a hold, to write it up (`explore discovery P<k> ...`), and the finish asks
+# once for any not written up. After the engagement tools/harvest_discoveries.py drafts a card and a
+# records entry from it, which an operator edits and promotes into the discovered store and the records.
+
+DISCOVERY_WRITEUP = ("mechanism", "applies_when", "measure", "fails")
+_CARDS = []
+DISCOVERED_HEADING = "Discovered in earlier engagements"       # as the techniques tool lists them, apart from the skills' cards
+
+
+def discoveries_on():
+    """harness.toml's `discoveries` (run.sh's S800_DISCOVERIES): on unless it is 0. Off, nothing of discoveries is
+    recorded, said or listed: no record, no note, no write-up, no discovered card."""
+    return os.environ.get("S800_DISCOVERIES", "1") != "0"
+
+
+def cards_start_line():
+    """The line beside a listing of cards, with discoveries on: they are where to start, not the limit."""
+    return ("The cards are where to start, not the limit: a design none of them holds is welcome, and one that pays is "
+            "recorded as a discovery (`explore discoveries`)." if discoveries_on() else "")
+
+
+def design_new_line():
+    """Where the designs run out or the runs stop paying, with discoveries on: design something new, not only from cards."""
+    return ("Beyond the cards: a new design from the newest profile and this engine's code (what is special in this model, "
+            "hardware or traffic, `explore property`) is welcome, and one that pays is recorded as a discovery."
+            if discoveries_on() else "")
+
+
+def card_index():
+    """The skills' technique cards ({name, skill, signals, ...}), read once from the techniques tool: installed, the skills
+    beside this tool; in S800's source tree, where no catalog lies beside it, the adapter's skills. [] without a catalog."""
+    if _CARDS:
+        return _CARDS[0]
+    rows = techniques_json()
+    adapter = Path(__file__).resolve().parents[2] / "adapter" / "skills"
+    if not rows and adapter.is_dir():
+        try:
+            out = subprocess.run([sys.executable, str(TECHNIQUES_TOOL), "--json"], capture_output=True, text=True, timeout=60,
+                                 env={**os.environ, "TECHNIQUES_ROOT": str(adapter)})
+            rows = json.loads(out.stdout) if out.returncode == 0 and out.stdout.strip() else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            rows = []
+    _CARDS.append([r for r in rows if isinstance(r, dict) and r.get("name")] if isinstance(rows, list) else [])
+    return _CARDS[0]
+
+
+def design_technique(p):
+    """The technique a design names: the card it was taken as, or the technique its offer names; "" for none."""
+    return str(p.get("technique") or (p.get("catalog") if p.get("from_catalog") == "technique" else "") or "")
+
+
+def card_of(p):
+    """The skill card a design was built from, or None: the card whose name its technique names (the same name, or one
+    held in the other). A name check only: what a card holds in other words is the harvest's question, not this one."""
+    t = " ".join(design_technique(p).lower().split())
+    if not t:
+        return None
+    for e in card_index():
+        n = " ".join(str(e["name"]).lower().split())
+        if t == n or (len(t) >= 12 and t in n) or (len(n) >= 12 and n in t):
+            return e
+    return None
+
+
+def discovery_why(mem, p, depth=0):
+    """Why a design above config is a discovery (no card holds it), or None when a card does or it is config."""
+    if not p or p.get("layer") in (None, "config"):
+        return None
+    if p.get("components") and depth < 2:
+        pts = all_points(mem)
+        why = [w for w in (discovery_why(mem, pts.get(c), depth + 1) for c in p["components"]) if w]
+        return f"it combines designs one of which no card holds ({why[0]})" if why else None
+    kind = p.get("from_catalog")
+    if kind in (None, "own"):
+        return "your own design"
+    tech = design_technique(p)
+    if not tech:
+        return "an offer that names no technique" if kind == "offer" else "a design that names no technique"
+    if not card_index():
+        return None                     # no catalog to look in: the technique it names may well be a card
+    return None if card_of(p) else f"the technique it names ({tech[:80]}) is no skill's card"
+
+
+def discovery_runs(mem):
+    """{design: (how, run)} of the designs above config that paid: a stack step credited to the design alone ("kept"), or a
+    design closed shipped, at its best credited run ("shipped")."""
+    pts, out = all_points(mem), {}
+    st = stack(mem) or {}
+    for s in st.get("steps") or []:
+        p = pts.get(s.get("design") or "")
+        if p and not s.get("mixed") and p.get("layer") != "config":
+            m = find_measurement_or_none(mem, s["run"])
+            if m:
+                out.setdefault(s["design"], ("kept", m, s))
+    for pid, p in pts.items():
+        if p.get("status") != "shipped" or p.get("layer") == "config":
+            continue
+        best = max(p.get("measured_runs") or [], key=lambda r: r.get("gain") or -1, default=None)
+        m = find_measurement_or_none(mem, best["run"]) if best else None
+        if pid in out:
+            out[pid] = ("kept and shipped", *out[pid][1:])
+        elif m:
+            out[pid] = ("shipped", m, None)
+    return out
+
+
+def discovery_code(mem, pid, m):
+    """What a discovery changed: its builder's patch and worktree, the engine diff its run served, and the files,
+    functions and kernels its own code touches."""
+    b = (mem.get("builders") or {}).get(pid) or {}
+    code = {}
+    with contextlib.suppress(Exception):
+        code = design_code(mem).get(pid) or {}
+    diff = PATCHES / f"{m.get('engine')}.diff"
+    return {"files": (code.get("files") or [])[:30], "functions": (code.get("functions") or [])[:30],
+            "kernels": (code.get("kernels") or [])[:20], "patch": b.get("patch"), "worktree": b.get("worktree"),
+            "engine": m.get("engine"), "engine_diff": str(diff) if m.get("engine") != mem.get("stock_engine") and diff.is_file() else None}
+
+
+def discovery_signal(mem, p, m, parent):
+    """The signal the design declared it moves, at its parent run and at its own: {id, parent, run}, or None."""
+    sid = (p.get("signal") or {}).get("id")
+    if not sid:
+        return None
+    stage = (p.get("signal") or {}).get("stage")
+    out = {"id": sid, "stage": stage, "declared_from": (p.get("signal") or {}).get("from"),
+           "declared_value": (p.get("signal") or {}).get("value")}
+    for name, run in (("parent", parent), ("run", m)):
+        with contextlib.suppress(Exception):
+            out[name] = measured_signal(mem, run, sid, stage)[0] if run else None
+    return out
+
+
+def sync_discoveries(mem, force=False):
+    """Record every design that paid and that no card holds as a discovery (D<k>), and keep each one's best credited run.
+    Returns the discoveries recorded now. At a boundary it looks again only when a run was filed or a design closed since
+    it last looked (`force`: a command that lists or writes them up looks always)."""
+    if not discoveries_on():
+        return []
+    mark = [len(mem.get("measurements") or []), sorted(pid for pid, p in all_points(mem).items() if p.get("status") in CLOSED)]
+    if not force and mem.get("discoveries_looked") == mark:
+        return []
+    mem["discoveries_looked"] = mark
+    rows = mem.setdefault("discoveries", [])
+    by_design = {d["design"]: d for d in rows}
+    pts, new = all_points(mem), []
+    for pid, (how, m, step) in discovery_runs(mem).items():
+        p = pts.get(pid) or {}
+        why = discovery_why(mem, p)
+        if not why:
+            continue
+        parent, others = credit_parent(mem, m)
+        gain = m["income"] / parent["income"] - 1 if parent and not others and parent.get("income") else None
+        if gain is None and step and not step.get("mixed"):
+            parent, gain = find_measurement_or_none(mem, step.get("over")), step.get("gain")
+        if gain is None or gain <= 0:
+            continue
+        old = by_design.get(pid)
+        if old and (old.get("gain") or 0) >= gain and old.get("how") == how:
+            continue
+        command = next((s.get("command") for s in reversed(mem.get("snapshots") or [])
+                        if s.get("serve") == m.get("serve") and s.get("command")), "") or ""
+        row = {"design": pid, "title": p.get("title"), "layer": p.get("layer"), "origin": p.get("from_catalog") or "own",
+               "offer": p.get("catalog") if p.get("from_catalog") == "offer" else None, "technique": design_technique(p) or None,
+               "why": why, "how": how, "run": m["id"], "parent": (parent or {}).get("id"), "seed": str(m.get("seed")),
+               "load": str(m.get("load")), "window_s": m.get("window_s"), "income": m.get("income"),
+               "parent_income": (parent or {}).get("income"), "gain": round(gain, 4), "mechanism": p.get("mechanism"),
+               "signal": discovery_signal(mem, p, m, parent), "code": discovery_code(mem, pid, m),
+               "flags": list(m.get("changed") or []), "launch": m.get("launch", m.get("serve")), "command": command[:1500],
+               "at": stamp(), "t": round(time.time(), 1)}
+        if old:
+            old.update({k: v for k, v in row.items() if k not in ("at", "t")})
+            journal(mem, "discovery", id=old["id"], design=pid, run=m["id"], gain=row["gain"], how=how, why="a better credited run")
+        else:
+            row = {"id": f"D{len(rows) + 1}", **row, "writeup": None, "told": None}
+            rows.append(row)
+            by_design[pid] = row
+            new.append(row)
+            journal(mem, "discovery", id=row["id"], design=pid, run=m["id"], parent=row["parent"], gain=row["gain"], how=how,
+                    why=f"{pid} paid and no card holds it: {why}")
+    return new
+
+
+def discovery_line(d):
+    return (f"{d['id']} {d['design']} [{d['layer']}] {str(d.get('title') or '')[:80]}: {d['how']} at {d['run']}, "
+            f"{d['gain']:+.0%} over {d.get('parent') or '?'} (seed {d['seed']}, c={d['load']}); no card holds it: {d['why']}")
+
+
+def discovery_ask(d):
+    return (f"`explore discovery {d['design']} --mechanism \"what it changes and why that removes the loss\" --applies-when "
+            f"\"the measurement that shows a run has the loss\" --measure \"the command and the number that moves\" --fails \"when it "
+            f"does not apply or goes wrong\"`")
+
+
+def discovery_news(mem):
+    """The discovery notes at a boundary of the agent's: each discovery not yet written up, once, and once in the finish
+    phase the ones still not written up. A note, never a hold: nothing waits on a write-up."""
+    said = []
+    if not discoveries_on():
+        return said
+    with contextlib.suppress(Exception):
+        sync_discoveries(mem)
+    for d in mem.get("discoveries") or []:
+        if d.get("told") or d.get("writeup"):
+            continue
+        d["told"] = stamp()
+        said.append(f"{d['design']} is a discovery (no card holds it: {d['why']}): {d['how']} at {d['run']}, {d['gain']:+.0%} "
+                    f"over {d.get('parent') or 'its parent'} on seed {d['seed']}, c={d['load']}. Write it up so later engagements can "
+                    f"use it: {discovery_ask(d)}. A note, not a hold: it takes a minute, whenever suits you.")
+    note = discovery_finish_note(mem)
+    return said + ([note] if note else [])
+
+
+def discovery_finish_note(mem):
+    """Once, in the finish phase: the discoveries not written up yet. A note, not a gate."""
+    fs = finish_start(mem)
+    left = [d for d in mem.get("discoveries") or [] if not d.get("writeup")] if discoveries_on() else []
+    if not left or mem.get("discoveries_finish_told") or not fs or time.time() < fs:
+        return ""
+    mem["discoveries_finish_told"] = stamp()
+    return (f"Before you deliver: {len(left)} discover{'y' if len(left) == 1 else 'ies'} of this engagement "
+            f"{'is' if len(left) == 1 else 'are'} not written up ({', '.join(d['design'] for d in left)}). A design no card held "
+            "that paid becomes a reference card for later engagements from its write-up: "
+            + "; ".join(discovery_ask(d) for d in left[:3]) + ". A note, not a gate: the finish does not wait on it.")
+
+
+def discoveries_md(mem):
+    """The Discoveries section of REPORT.md (`explore stack --md`): each discovery, its credited gain and its write-up."""
+    rows = mem.get("discoveries") or []
+    if not rows or not discoveries_on():
+        return ""
+    out = ["", "### Discoveries", "",
+           "Designs no skill card held that paid, each credited over its parent run on the same seed and load. Each becomes a "
+           "reference card for later engagements after the engagement (tools/harvest_discoveries.py).", "",
+           "| id | design | layer | run | over | gain | no card holds it because | written up |", "|---|---|---|---|---|---|---|---|"]
+    for d in rows:
+        out.append(f"| {d['id']} | {d['design']} {str(d.get('title') or '').replace('|', '/')[:90]} | {d['layer']} | {d['run']} | "
+                   f"{d.get('parent') or '-'} | {d['gain']:+.0%} | {str(d['why']).replace('|', '/')} | {'yes' if d.get('writeup') else 'no'} |")
+    for d in rows:
+        w = d.get("writeup") or {}
+        if w:
+            out += ["", f"**{d['id']} ({d['design']}).** Mechanism: {w.get('mechanism')} Applies when: {w.get('applies_when')} "
+                    f"Measure: {w.get('measure')} Fails: {w.get('fails')}"
+                    + (f" Bound: {w['bound']}" if w.get("bound") else "") + (f" Code: {w['where']}" if w.get("where") else "")]
+    return "\n".join(out)
+
+
+def cmd_discovery(args):
+    """`explore discovery P<k> --mechanism ... --applies-when ... --measure ... --fails ...`: write a discovery up."""
+    if not discoveries_on():
+        sys.exit("explore: no such command in this engagement")
+    with memory() as mem:
+        sync_discoveries(mem, force=True)
+        d = next((x for x in mem.get("discoveries") or [] if x["design"] == args.point or x["id"] == args.point), None)
+        if not d:
+            p = all_points(mem).get(args.point)
+            if not p:
+                sys.exit(f"no design {args.point}")
+            why = discovery_why(mem, p)
+            sys.exit(f"{args.point} is not a discovery: " + ("a skill's card holds it (" + str((card_of(p) or {}).get('name') or design_technique(p))
+                                                              + "); its card is the reference already." if not why else
+                                                              "it is recorded when it is kept on the stack or shipped with a credited gain "
+                                                              "over its parent run on the same seed and load."))
+        missing = [f"--{k.replace('_', '-')}" for k in DISCOVERY_WRITEUP if not (getattr(args, k, None) or "").strip()]
+        if missing:
+            sys.exit(f"A write-up names {', '.join(missing)}: the mechanism, the measurement that shows a run has the loss it "
+                     "removes, the command and number that show it worked, and when it fails.")
+        d["writeup"] = {k: " ".join(str(getattr(args, k) or "").split()) for k in (*DISCOVERY_WRITEUP, "bound", "where")
+                        if getattr(args, k, None)} | {"at": stamp(), "by": BY}
+        journal(mem, "discovery", id=d["id"], design=d["design"], action="written up", why="the discovery's write-up")
+    print(f"{d['id']} ({d['design']}) written up. It goes into REPORT.md (`explore stack --md`) and, after the engagement, into a "
+          "draft reference card for later engagements (tools/harvest_discoveries.py).")
+
+
+def cmd_discoveries(args):
+    """`explore discoveries`: the designs no card held that paid, and whether each is written up."""
+    if not discoveries_on():
+        if args.finish_note:
+            return None
+        sys.exit("explore: no such command in this engagement")
+    if args.finish_note:
+        with memory() as mem:
+            sync_discoveries(mem, force=True)
+            note = discovery_finish_note(mem)
+        return print(note) if note else None
+    with memory() as mem:
+        sync_discoveries(mem, force=True)
+        rows = list(mem.get("discoveries") or [])
+    if args.pending:
+        rows = [d for d in rows if not d.get("writeup")]
+    if args.json:
+        return print(json.dumps(rows, indent=1))
+    if not rows:
+        return print("No discovery yet" + (" left to write up" if args.pending else "") + ": a design no card holds is recorded "
+                     "here when it is kept on the stack or shipped with a credited gain.")
+    for d in rows:
+        print(discovery_line(d) + ("" if d.get("writeup") else f"\n  not written up: {discovery_ask(d)}"))
+
+
 def cmd_negatives(args):
     """Search the negative examples, print one whole, or list the finish-time (ship) checks."""
     all_ = negatives()
@@ -11052,7 +11377,8 @@ def cmd_next(args):
     if over and not load_step_open(mem):
         points = [(k, q) for k, q in points if q["layer"] != "config"]          # the sprint is over: config is not an option
     if not points:
-        return print("No open design above config" + (f" (the config sprint is over: {why})" if over else "") + ". The step above is the one to take.")
+        return print("No open design above config" + (f" (the config sprint is over: {why})" if over else "") + ". The step above is the one to take."
+                     + (" " + design_new_line() if design_new_line() else ""))
     first = [(k, q) for k, q in points if q.get("first") and not is_tested(mem, k)]
     if first:                       # a precondition, not a rank: every other run is paired against it
         k, q = first[0]
@@ -11101,6 +11427,9 @@ def cmd_next(args):
     elif left_open:
         print(f"Catalog: {len(left_open)} designs earlier engagements left open on this model, none in the plan yet (`explore catalog`): "
               + ", ".join(f"{c['id']} [{c['layer']}]" for c in left_open[:10]) + ".")
+    if cards_start_line():
+        print("Cards: `explore catalog --signal ID` lists the skills' cards for a loss (and, apart, any discovered in engagements "
+              "before this one). " + cards_start_line())
     earlier = layer_priors()
     if earlier:
         # Include sample counts alongside per-layer historical means so single-engagement figures are distinguished from broader averages.
@@ -11309,7 +11638,8 @@ def main():
         if arg == "--gain":                 # argparse reads "-5-0" as an option
             sys.argv[i:i + 2] = [f"--gain={sys.argv[i + 1]}"]
             break
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    doc = __doc__ if discoveries_on() else re.sub(r"    explore discovery P7 .*?lists them\)\n", "", __doc__, flags=re.S)
+    ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--all", action="store_true", help="show every open point")
     ap.set_defaults(func=cmd_plan)
     sub = ap.add_subparsers(dest="cmd")
@@ -11610,6 +11940,21 @@ def main():
     s = sub.add_parser("loops", help="every loop so far and the three numbers: the loop, the speedup, the first proposal")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_loops)
+    if discoveries_on():                   # harness.toml's `discoveries`: off, these commands do not exist
+        s = sub.add_parser("discovery", help="write up a discovery (a design no card holds that paid) so later engagements can use it")
+        s.add_argument("point", help="the design (P<k>) or the discovery (D<k>)")
+        s.add_argument("--mechanism", help="what it changes and why that removes the loss")
+        s.add_argument("--applies-when", dest="applies_when", help="the measurement that shows a run has the loss it removes")
+        s.add_argument("--measure", help="the command that shows it worked, and the number that moves")
+        s.add_argument("--fails", help="when it does not apply, and how it goes wrong")
+        s.add_argument("--bound", help="optional: how to compute the most it can give from a profile")
+        s.add_argument("--where", help="optional: the engine's files and functions it changes")
+        s.set_defaults(func=cmd_discovery)
+        s = sub.add_parser("discoveries", help="the designs no card held that paid, and whether each is written up")
+        s.add_argument("--pending", action="store_true", help="only those not written up")
+        s.add_argument("--finish-note", dest="finish_note", action="store_true", help=argparse.SUPPRESS)
+        s.add_argument("--json", action="store_true")
+        s.set_defaults(func=cmd_discoveries)
     s = sub.add_parser("tally", help="runs of a changed engine by layer, designs by layer, the designer's last visit")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_tally)
@@ -11801,6 +12146,8 @@ def main():
     elif args.func in (cmd_add, cmd_close) and BY == "main" and not os.environ.get("EXPLORE_QUIET"):
         with memory() as mem:
             news = revision_again(mem, "design_added" if args.func is cmd_add else "design_closed")
+            if args.func is cmd_close and getattr(args, "verdict", None) == "shipped":
+                news += discovery_news(mem)         # a design shipped: a discovery is said at once, not at the next boundary
         if news:
             print("\n".join(news))
     # Not for cmd_watch/cmd_gate/cmd_test_gate, whose output goes to logs the agent may never read, and not for the hooks'

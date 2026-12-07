@@ -5,7 +5,8 @@ Into each root, in this order: the method's skills (every directory its manifest
 keeps its tools in one and the adapter's pages in another), then the external skills present (KDA's), then the subagent
 role pages (shared parts put back in, the ones config turns off left out, in the form the CLI reads), then the method's
 records (`records` in its manifest: reference pages of earlier engagements, installed at the root's records/, beside
-skills/, and read by both of a method's loops), then the learned
+skills/, and read by both of a method's loops), the cards discovered in earlier engagements (`discovered`: installed at
+the root's discovered/ only while the switch it names is on), then the learned
 layer laid over them. A method with a Hermit adapter (`adapter` in its manifest) names what of it exists only for its
 self-improving stream (`when_on`: the adapter's ADAPTER.md, which the method's run.sh composes into the always-on file,
 and pages or settings only the stream writes): those are installed only when the method's run.sh has the stream on (it
@@ -76,6 +77,17 @@ def install(method_dir, cli, config):
         if records and records.is_dir():
             (path / "records").mkdir(parents=True, exist_ok=True)
             copy_tree(records, path / "records")
+        # Cards promoted from earlier engagements' discoveries (`discovered`: a store of their own, never mixed into a
+        # skill's catalog), at the root's discovered/, only while the switch it names is on; removed when it is off.
+        found = manifest.get("discovered") or {}
+        if found:
+            on = os.environ.get(found.get("env") or "", "1") != "0"
+            src, dst = method_dir / found["dir"], path / "discovered"
+            if on and src.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+                copy_tree(src, dst)
+            elif dst.is_dir():
+                shutil.rmtree(dst)
         ext = external_dir(manifest)
         if ext and ext.is_dir():
             try:
@@ -121,7 +133,7 @@ def install(method_dir, cli, config):
                         if gone:
                             said.append(f"render: a learned role page names a shared part that is missing ({', '.join(gone)})")
                             missing += gone
-        for page in pages(skills, path / "agents", path / "subagents", path / "records"):
+        for page in pages(skills, path / "agents", path / "subagents", path / "records", path / "discovered"):
             if page.suffix == ".md":
                 try:
                     text = page.read_text()

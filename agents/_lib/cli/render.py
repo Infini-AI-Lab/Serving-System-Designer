@@ -14,7 +14,8 @@ What a page may hold:
   vocabulary, which each driver's preface maps onto its own tools. KEY is, in order:
   - `skill NAME`: the name this CLI loads a skill by (dsh: `kernel-wiki` for KernelWiki);
   - one of the method's own clauses (method.json `vocab`): text the method states only on a CLI that has, or lacks, a
-    capability of its driver (`"unless": "subagent_events"`); its own `{{cli:...}}` are rendered too;
+    capability of its driver (`"unless": "subagent_events"`), or only while a switch of the method is on (`"env": "VAR"`:
+    stated unless VAR is 0); its own `{{cli:...}}` are rendered too;
   - the driver's vocabulary (driver.json `vocab`), with `{root}` the install root as the agent sees it;
   - the driver's capabilities, a number or word of its `config` (the value the CLI itself is configured with, e.g.
     `job_wait_max_s`), and its `process`, `label` and `home`.
@@ -23,6 +24,7 @@ An unknown KEY, or a missing part, leaves its marker in the page and is reported
 written. A preface also takes `{{method:KEY}}` (the method's preface words) and `{{if NS:KEY}}...{{else}}...{{end}}`.
 """
 import json
+import os
 import re
 import shlex
 import sys
@@ -57,6 +59,8 @@ class Context:
         self.facts, self.words = facts or {}, words or {}
 
     def gate(self, entry):
+        if "env" in entry:                       # a method's switch (run.sh exports it): on unless it is 0
+            return os.environ.get(entry["env"], "1") != "0"
         if "if" in entry:
             return C.capable(self.cli, entry["if"])
         if "unless" in entry:

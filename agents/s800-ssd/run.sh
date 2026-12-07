@@ -70,6 +70,11 @@ DESIGN_SOURCE="$(cfg design_source)"
 [ "${HERMIT_ON:-0}" = 1 ] || DESIGN_SOURCE=any
 export S800_DESIGN_SOURCE="${DESIGN_SOURCE:-catalog}"
 if [ "${HERMIT_ON:-0}" != 1 ]; then PAGE_MODE=single; elif [ "$S800_DESIGN_SOURCE" = catalog ]; then PAGE_MODE=catalog; else PAGE_MODE=advise; fi
+# Discoveries (harness.toml's discoveries, on by default): a design no card holds that pays is recorded and written up,
+# both loops' pages encourage designing past the cards (page_mode.py's `discoveries` passages, method.json's env-gated
+# clauses), and the cards discovered in earlier engagements are installed at the root's discovered/ (install_method.py).
+# Off: none of it, for explore, the hooks, the stream and the install alike.
+case "$(cfg discoveries)" in False|false|0) export S800_DISCOVERIES=0 ;; *) export S800_DISCOVERIES=1; PAGE_MODE="$PAGE_MODE,discoveries" ;; esac
 # Render the mode-specific session goal (`goal.md` filtered via `page_mode.py`) consumed by the CLI driver on the initial session.
 mkdir -p "$AGENT_LOGS"
 python3 "$HERE/page_mode.py" "$PAGE_MODE" < "$HERE/goal.md" > "$AGENT_LOGS/goal.md"
@@ -109,6 +114,14 @@ always_on() {                       # $1: an install root
     echo '```'
   fi
   echo "Each layer skill's techniques.md holds reference cards, looked up when a profile's loss matches one (\`techniques --signal ID\`): not the space of designs, and a design no card holds is as valid."
+  # The cards discovered in engagements before this one (adapter/discovered, installed beside skills/ only with
+  # discoveries on): a store of their own, never mixed into a skill's techniques.md.
+  if [ "${S800_DISCOVERIES:-1}" = 1 ] && ls "$root/discovered"/serving-*.md > /dev/null 2>&1; then
+    echo "Cards discovered in engagements before this one, each a reference from the run it came from, kept apart from the skills' own (\`techniques\` lists them under their own heading):"
+    echo '```'
+    for doc in "$root/discovered"/serving-*.md; do [ -f "$doc" ] && echo "$doc"; done
+    echo '```'
+  fi
   # Three rules that are stated in the brief and needed long after it. The brief is the first message and does
   # not survive compaction; measured on four finished runs, every agent opened the contract exactly once, in
   # one case 142 messages into a 240,580-message run. Each of these costs the whole engagement when it is
@@ -196,6 +209,7 @@ mkdir -p "$MATERIALS"
 cp -r "$HERE/skills/." "$MATERIALS/"
 cp -r "$HERE/adapter/skills/." "$MATERIALS/"
 if [ -d "$HERE/adapter/records" ]; then mkdir -p "$MATERIALS/records" && cp -r "$HERE/adapter/records/." "$MATERIALS/records/"; fi
+if [ "${S800_DISCOVERIES:-1}" = 1 ] && [ -d "$HERE/adapter/discovered" ]; then mkdir -p "$MATERIALS/discovered" && cp -r "$HERE/adapter/discovered/." "$MATERIALS/discovered/"; fi
 if [ -d "$HERE/learned" ]; then mkdir -p "$MATERIALS/learned" && cp -r "$HERE/learned/." "$MATERIALS/learned/"; fi
 cp "$HERE/CLAUDE.md" "$MATERIALS/CLAUDE.md"
 

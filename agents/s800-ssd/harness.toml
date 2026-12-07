@@ -47,6 +47,13 @@ hermit_method = "first-principles"
 #   "any"      main agent creates all designs directly (always used when hermit_stream is off).
 design_source = "catalog"
 
+# Discoveries: a design no skill card holds that is kept or shipped with a credited gain is a discovery. When true,
+# explore records it and asks the agent, as a note, to write it up; both loops' pages encourage designing past the cards;
+# the cards promoted from earlier discoveries (adapter/discovered/, listed apart from the skills' own) are installed;
+# and the post-run harvest drafts new ones (tools/harvest_discoveries.py). When false: none of it (no record, no note,
+# no page text, no discovered cards, no harvest). Per run: --set discoveries=false
+discoveries = true
+
 hermit_review = "targeted"                # "targeted": code attributes GPU/agent time losses (hermit/accounts.py), handles policy-addressable
                                           # losses via policy.toml, and invokes the model reviewer only for non-policy losses priced above threshold.
                                           # "always": invoke an unconstrained model review at every check.
