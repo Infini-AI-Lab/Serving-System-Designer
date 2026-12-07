@@ -96,7 +96,8 @@ a gate on ideas.
 <!-- when: discoveries -->
 
 **The cards are where to start, not the limit.** The skills' cards, and the cards discovered in engagements before this
-one (`techniques` lists them apart), hold what someone has written down. The aim is the best serving system for this
+one (each skill's `discovered.md`, beside its `techniques.md`; `techniques` lists them apart), hold what someone has
+written down. The aim is the best serving system for this
 model, this hardware and this traffic, and that often needs an optimization no one has written down yet. Look for what
 is special here (`explore property`), and design past what the cards hold: the part of the loss a card does not reach,
 or what this model or hardware allows beyond it. A new optimization that pays is recorded as a discovery (`explore

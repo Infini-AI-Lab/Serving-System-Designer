@@ -537,3 +537,39 @@ page the example was taken from.
 - measured: income fell by about half; the cache hit fell from 0.97 to 0.78, whole contexts prefilled again.
 - seen: an engagement on the sync-baseline branch, 2026-11-30
 - from: skills/serving-scheduler/SKILL.md
+
+## E59. Replicas sharing one host copy of a lookup table, instead of tensor parallelism
+- layer: architecture
+- signals: kernel.communication, log.kv_pool, hw.pcie
+- structure: multi-gpu, moe, lookup table larger than device memory
+- did: two single-GPU replicas with session- or prefix-affine routing replaced a two-GPU tensor-parallel launch on GPUs without NVLink; the per-layer embedding table was held once in host shared memory and registered for GPU reads by both replicas.
+- measured: +12.4% over the tensor-parallel launch on the same seed and load in one run, +16.6% credited in a second; the parallel layout removed every all-reduce per forward (dev measurements).
+- seen: qwen3.8-flash-next-awq-int4-2xh200nvl-agentx-v2_claude-sonnet-5-5_20261127-123542; qwen3.8-flash-next-awq-int4-2xh200nvl-agentx-v2-tests5_claude-sonnet-5-5_20261130-061647
+- from: discovered (serving-specialize/discovered.md)
+
+## E60. Recurrent states published only at anchors and prompt ends
+- layer: cache
+- signals: map.thrash, log.state_pool, cache.other_loss
+- structure: recurrent hybrid
+- did: a chunked cold prefill had donated one recurrent state per chunk boundary; publishing states only at sparse anchors and at the prompt end kept each active session's prompt-end state resident through bursts of long cold prompts.
+- measured: +72.7% credited on the same seed and load; a long re-prefill per affected turn became a hit (dev measurements).
+- seen: nemotron3.5-super-vl-120b-a12b-nvfp4-h200nvl-agentx-v2_claude-sonnet-5-5_20261129-202214
+- from: discovered (serving-cache/discovered.md)
+
+## E61. Prefill MoE dequantised once per layer, then a bf16 grouped GEMM
+- layer: kernel
+- signals: kernel.moe_experts, step.prefill_ms
+- structure: moe, 4-bit weight-only experts
+- did: for large extends the 4-bit experts of each layer were decoded once into a shared bf16 scratch and run as a bf16 grouped GEMM; decode kept the 4-bit kernel (dequant checked bit-exact against a direct dequant of the checkpoint; global scale in an fp32 epilogue; error against an fp32 reference no larger than the 4-bit kernel's; the precision gate and every behaviour test passed).
+- measured: +16.6% credited over its parent on the same seed and load; prefill MoE time down by about a third at large row counts (dev measurements).
+- seen: nemotron3.5-super-vl-120b-a12b-nvfp4-h200nvl-agentx-v2_claude-sonnet-5-5_20261129-202214
+- from: discovered (serving-kernels/discovered.md)
+
+## E62. Sparse-attention indexer scored at verify width
+- layer: kernel
+- signals: kernel.attention, kernel.spec
+- structure: trained sparse attention, speculative decoding
+- did: the indexer's decode scorer scored all of a request's verify rows and heads against one pass over its keys instead of one thread-block group per row.
+- measured: +6.2% credited over its parent on the same seed and load; the scorer had run at a small fraction of HBM bandwidth before (dev measurements).
+- seen: qwen3.8-flash-next-awq-int4-2xh200nvl-agentx-v2-tests5_claude-sonnet-5-5_20261130-061647
+- from: discovered (serving-kernels/discovered.md)

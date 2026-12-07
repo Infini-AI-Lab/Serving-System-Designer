@@ -12,10 +12,11 @@
     techniques --check [--codebook FILE]         every catalog is well formed; exit 1 and the reasons otherwise
 
 Cards discovered in engagements before this one (designs no card held that paid, promoted after the engagement by
-tools/harvest_discoveries.py) are a store of their own, `discovered/` beside `skills/` (one file a skill,
-`discovered/<skill>.md`, in the same format, each card naming the run it came from on its `sources` line). They are
-listed apart from the skills' own cards, under their own heading, never merged into a skill's list; with harness.toml's
-`discoveries` off they are neither installed nor read.
+tools/harvest_discoveries.py) are stored with the skills, each skill's in a file of its own beside (never inside) its
+catalog: `<skill>/discovered.md`, in the same format, each card naming the run it came from on its `sources` line
+(serving-research/discovered-cards.md says the rules). They are listed apart from the skills' own cards, under their own
+heading, never merged into a skill's list (`--signal`, `--skill`, words, `show`, `--json` marks them `discovered`);
+with harness.toml's `discoveries` off they are neither installed nor read.
 
 A skill's page explains a layer. Its catalog (`techniques.md` beside the page, and `techniques-<part>.md` where it is split) is the list of what can be built in that
 layer, one entry a technique, each stating which measured signal it moves. A profile names a loss by its signal
@@ -53,6 +54,7 @@ HERE = Path(__file__).resolve().parent
 FIELDS = ("signals", "stage", "mechanism", "where", "measure", "bound", "fails", "sources")
 STAGES = ("decode", "prefill", "cache", "queue", "memory", "host", "any")
 NAME = "techniques*.md"          # a skill's catalog; a long one may be split (techniques-<part>.md), one file a CLI can load whole
+FOUND = "discovered.md"          # a skill's discovered cards, beside its catalog and never part of it
 FIELD = re.compile(r"^- (\w+):\s*(.*)$")
 # The provenance of a card promoted from a discovery (tools/harvest_discoveries.py): the run key it was found in.
 PROVENANCE = re.compile(r"\bdiscovered in `?[a-z0-9][a-z0-9.-]*_[a-z0-9][a-z0-9.-]*_\d{8}-\d{6}(?:-\d+)?`?")
@@ -61,15 +63,9 @@ PROVENANCE = re.compile(r"\bdiscovered in `?[a-z0-9][a-z0-9.-]*_[a-z0-9][a-z0-9.
 DISCOVERED_HEADING = "Discovered in earlier engagements"     # the heading the discovered cards are listed under
 
 
-def discovered_dirs():
-    """Where the discovered cards are: named (TECHNIQUES_DISCOVERED), or `discovered/` beside each skills root (installed:
-    the root's discovered/; in S800's source tree, the adapter's). None with discoveries off (S800_DISCOVERIES=0)."""
-    if os.environ.get("S800_DISCOVERIES", "1") == "0":
-        return []
-    named = os.environ.get("TECHNIQUES_DISCOVERED")
-    if named is not None:
-        return [Path(p) for p in named.split(os.pathsep) if p]
-    return [r.parent / "discovered" for r in roots() if (r.parent / "discovered").is_dir()]
+def discoveries_on():
+    """harness.toml's `discoveries` (run.sh's S800_DISCOVERIES): on unless it is 0. Off, no skill's discovered.md is read."""
+    return os.environ.get("S800_DISCOVERIES", "1") != "0"
 
 
 def roots():
@@ -118,10 +114,10 @@ def load():
     for root in roots():
         for path in sorted(root.glob(f"*/{NAME}")):
             out += parse(path)
-    for d in discovered_dirs():
-        for path in sorted(d.glob("serving-*.md")):
-            for e in parse(path):
-                out.append({**e, "skill": path.stem, "discovered": True})
+    if discoveries_on():
+        for root in roots():
+            for path in sorted(root.glob(f"*/{FOUND}")):
+                out += [{**e, "discovered": True} for e in parse(path)]
     return out
 
 
@@ -181,7 +177,7 @@ def check(entries, codebook):
         if e.get("discovered") and not PROVENANCE.search(e["sources"] or ""):
             bad.append(f"{at}: a discovered card names the run it was discovered in on its `sources` line (`discovered in <run key>`)")
         if e.get("discovered") and known_skills and e["skill"] not in known_skills:
-            bad.append(f"{at}: discovered/{e['skill']}.md is named after no skill with a catalog")
+            bad.append(f"{at}: {e['skill']}/{FOUND} lies beside no skill's catalog (techniques.md)")
         if (e["skill"], e["name"].lower(), bool(e.get("discovered"))) in seen:
             bad.append(f"{at}: a second entry of this name in the {'discovered store' if e.get('discovered') else 'skill'}")
         seen.add((e["skill"], e["name"].lower(), bool(e.get("discovered"))))

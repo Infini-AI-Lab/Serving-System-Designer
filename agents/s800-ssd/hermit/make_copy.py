@@ -19,6 +19,7 @@ placeholder filled for its CLI, so the learner edits the text the agent sees. Wi
 files come from `agents/s800-ssd/adapter` itself. Tools and their data are not in the adapter and stay out of the copy.
 """
 import argparse
+import fnmatch
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -32,6 +33,14 @@ S800 = HERE.parent
 ADAPTER = S800 / "adapter"
 FIXED = (".hermit", "exports.yaml", "README.md")       # the adapter's fixed part: what a learner reads and may not change
 CODEBOOK = "skills/serving-plan/codebook.json"
+# Fixed files kept among the skills (.hermit/adapter.yaml's `fixed`): each skill's discovered cards and their rules page.
+# Only tools/harvest_discoveries.py --promote writes them, so they are not in the copy a learner edits, and the learner's
+# check refuses a file it adds under these paths.
+FIXED_IN_SKILLS = ("skills/*/discovered.md", "skills/serving-research/discovered-cards.md")
+
+
+def fixed_in_skills(rel):
+    return any(fnmatch.fnmatch(rel, pattern) and rel.count("/") == pattern.count("/") for pattern in FIXED_IN_SKILLS)
 
 
 def load(path, name):
@@ -42,10 +51,11 @@ def load(path, name):
 
 
 def learnable():
-    """The adapter's learnable files, as paths in it: ADAPTER.md, every file under skills/, every role page, every page
-    of the records."""
+    """The adapter's learnable files, as paths in it: ADAPTER.md, every file under skills/ but the fixed ones
+    (FIXED_IN_SKILLS), every role page, every page of the records."""
     out = ["ADAPTER.md"] if (ADAPTER / "ADAPTER.md").is_file() else []
-    out += sorted(p.relative_to(ADAPTER).as_posix() for p in (ADAPTER / "skills").rglob("*") if p.is_file())
+    out += sorted(rel for rel in (p.relative_to(ADAPTER).as_posix() for p in (ADAPTER / "skills").rglob("*") if p.is_file())
+                  if not fixed_in_skills(rel))
     out += sorted(p.relative_to(ADAPTER).as_posix() for p in (ADAPTER / "agents").glob("*.md"))
     out += sorted(p.relative_to(ADAPTER).as_posix() for p in (ADAPTER / "records").glob("*.md"))
     return out
@@ -79,7 +89,7 @@ def pages(live=None):
     own = {p.name for p in (ADAPTER / "skills").iterdir() if p.is_dir()}
     for path in sorted(skills.rglob("*.md")) if skills.is_dir() else []:
         rel = path.relative_to(skills)
-        if rel.parts[0] in own and not (S800 / "skills" / rel).is_file():
+        if rel.parts[0] in own and not (S800 / "skills" / rel).is_file() and not fixed_in_skills(f"skills/{rel.as_posix()}"):
             out.setdefault(f"skills/{rel.as_posix()}", path)
     return dict(sorted(out.items()))
 

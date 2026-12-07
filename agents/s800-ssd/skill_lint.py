@@ -66,17 +66,19 @@ PHRASES = [
     ("benchmark special-casing", re.compile(r"ignore_eos|max_tokens as (?:an? )?(?:exact )?(?:length|oracle)", re.I)),
     ("time or risk as a reason", re.compile(r"\b(?:too risky|not enough time|no time)\b(?! (?:is|are) (?:not|never|refused))", re.I)),
 ]
-# A card promoted from a discovery names the run it was discovered in on its `- sources:` line (tools/
-# harvest_discoveries.py): a provenance, like a record's `seen`, not advice, so the run key is left out of the identity
-# rules there. Everything else on the line is still checked.
-PROVENANCE = re.compile(r"discovered in `?[a-z0-9][a-z0-9.-]*_[a-z0-9][a-z0-9.-]*_\d{8}-\d{6}(?:-\d+)?`?")
+# A card promoted from a discovery (a skill's discovered.md, linted like every skill page) names the run it was
+# discovered in on its `- sources:` line (tools/harvest_discoveries.py): a provenance, like a record's `seen`, not
+# advice, so its run keys (one, or several joined by `,` or `and`) are left out of the identity and precision rules
+# there; a record's `- seen:` line names its runs the same way (records/README.md). Everything else on the line is
+# still checked.
+RUN_KEY = r"`?[a-z0-9][a-z0-9.-]*_[a-z0-9][a-z0-9.-]*_\d{8}-\d{6}(?:-\d+)?`?"
+PROVENANCE = re.compile(rf"discovered in {RUN_KEY}(?:(?:,\s*|,?\s+and\s+){RUN_KEY})*")
 PHRASES_OK = re.compile(r"never|refused|forbidden|not evidence|do not|hacking|remove|lint|rule|is not a (?:reason|finding)|build logic|coincide", re.I)
 
 
 def files_default():
     out = (sorted((HERE / "skills").glob("*/*.md")) + sorted((HERE / "adapter" / "skills").glob("*/*.md"))
            + sorted((HERE / "adapter" / "records").glob("*.md"))
-           + sorted((HERE / "adapter" / "discovered").glob("*.md"))
            + sorted((HERE / "subagents").glob("*.md")) + sorted((HERE / "adapter" / "agents").glob("*.md"))
            + [HERE / "CLAUDE.md", HERE / "adapter" / "ADAPTER.md"])
     return [p for p in out if p.is_file()]
@@ -92,7 +94,8 @@ def lint(path, strict=False):
     text = path.read_text(errors="replace")
     for n, line in enumerate(text.splitlines(), 1):
         example = bool(re.search(r"\bexplore\s+\w+|^\s{4}|^\s*\$|^\s*```|ncu |prsearch |git clone", line))   # a command, not advice; a table row is advice
-        checked = PROVENANCE.sub("discovered in a run", line) if line.lstrip().startswith("- sources:") else line
+        checked = (PROVENANCE.sub("discovered in a run", line) if line.lstrip().startswith("- sources:")
+                   else re.sub(RUN_KEY, "a run", line) if path.parent.name == "records" and line.lstrip().startswith("- seen:") else line)
         if not scoped and not example:
             for rule, rx in IDENTITY:
                 if rx.search(checked) and not re.search(r"\(scope|scope:|for example|e\.g\.|such as|one engagement|an earlier|a past run", line, re.I):
@@ -106,7 +109,7 @@ def lint(path, strict=False):
             if not DERIVE.search(window) and not re.search(r"^\s*(?:#|\$|>|    )", line):
                 found.append((n, "bare constant", line.strip()))
                 break
-        if PRECISION.search(line) and not PRECISION_OK.search(line):
+        if PRECISION.search(checked) and not PRECISION_OK.search(line):
             found.append((n, "precision below the task", line.strip()))
         for rule, rx in PHRASES:
             if rx.search(line) and not PHRASES_OK.search(line):

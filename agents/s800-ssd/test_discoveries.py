@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Discoveries: a design no skill card holds that pays is recorded and written up in the run (explore), encouraged on
-both loops' pages, harvested after the run into a card of the discovered store and a records entry (tools/harvest_discoveries.py, beside
-tools/harvest_negatives.py), listed apart from the skills' own cards, and none of it with harness.toml's `discoveries`
-off. No GPU, model or network."""
+both loops' pages, harvested after the run into a card of its skill's discovered.md (stored with the skill, beside its
+techniques.md and never in it) and a records entry (tools/harvest_discoveries.py, beside tools/harvest_negatives.py),
+listed apart from the skills' own cards, and none of it with harness.toml's `discoveries` off. No GPU, model or
+network."""
 import argparse
 import contextlib
 import importlib.machinery
@@ -200,35 +201,68 @@ class Pages(unittest.TestCase):
 
 
 class Store(unittest.TestCase):
-    """The discovered store: listed apart from the skills' cards, and installed only with the switch on."""
+    """The discovered cards, stored with the skills (each skill's discovered.md beside its techniques.md): listed apart
+    from the skills' cards by every form of the techniques tool, installed with the skills only with the switch on, and
+    a fixed part of the adapter the outer loop cannot edit."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.skills = self.tmp / "skills"
+        shutil.copytree(HERE / "adapter" / "skills", self.skills)
 
     def card(self, name="Batch-shaped verify tiles", sources=f"discovered in {RUN_KEY} (seen once)"):
         return (f"## {name}\n- signals: kernel.attention\n- stage: decode\n- mechanism: m\n- where: python/x.py\n- measure: me\n"
                 f"- bound: b\n- fails: f\n- sources: {sources}\n")
 
-    def techniques(self, *argv, on=True, found=None):
-        env = {**os.environ, "TECHNIQUES_ROOT": str(HERE / "adapter" / "skills"), "TECHNIQUES_DISCOVERED": str(found or self.tmp),
-               "S800_DISCOVERIES": "1" if on else "0"}
+    def techniques(self, *argv, on=True, root=None):
+        env = {**os.environ, "TECHNIQUES_ROOT": str(root or self.skills), "S800_DISCOVERIES": "1" if on else "0"}
         return subprocess.run([sys.executable, str(TECHNIQUES), *argv], capture_output=True, text=True, env=env)
 
     def test_listed_apart_and_checked(self):
-        (self.tmp / "serving-kernels.md").write_text("# Cards discovered: serving-kernels\n\n" + self.card())
-        out = self.techniques("--signal", "kernel.attention").stdout
-        own, _, apart = out.partition("Discovered in earlier engagements")
-        self.assertIn(CARD, own)
-        self.assertIn("Batch-shaped verify tiles", apart)
-        self.assertNotIn("Batch-shaped verify tiles", own)
-        self.assertNotIn("Batch-shaped verify tiles", self.techniques("--signal", "kernel.attention", on=False).stdout)
+        (self.skills / "serving-kernels" / "discovered.md").write_text("# serving-kernels: discovered\n\n" + self.card())
+        for argv in (("--signal", "kernel.attention"), ("--skill", "serving-kernels"), ("verify", "tiles"), ("--stage", "decode")):
+            out = self.techniques(*argv).stdout
+            own, _, apart = out.partition("Discovered in earlier engagements")
+            self.assertIn("Batch-shaped verify tiles", apart, argv)
+            self.assertNotIn("Batch-shaped verify tiles", own, argv)
+            if argv[0] != "verify":
+                self.assertIn(CARD, own, argv)
+            self.assertNotIn("Batch-shaped verify tiles", self.techniques(*argv, on=False).stdout, argv)
+        rows = json.loads(self.techniques("--signal", "kernel.attention", "--json").stdout)
+        self.assertEqual([r["name"] for r in rows if r.get("discovered")], ["Batch-shaped verify tiles"])
+        self.assertTrue(all(r["skill"] == "serving-kernels" and r["file"].endswith("discovered.md") for r in rows if r.get("discovered")))
+        self.assertFalse(any(r.get("discovered") for r in json.loads(self.techniques("--json", on=False).stdout)))
+        shown = self.techniques("show", "Batch-shaped verify tiles").stdout
+        self.assertIn("discovered: a reference from the run its sources name", shown)
+        self.assertEqual(self.techniques("show", "Batch-shaped verify tiles", on=False).returncode, 1)
+        self.assertIn("serving-kernels 1", self.techniques().stdout.split("listed apart:")[1])
+        self.assertNotIn("listed apart", self.techniques(on=False).stdout)
         codebook = str(HERE / "adapter" / "skills" / "serving-plan" / "codebook.json")
         self.assertEqual(self.techniques("--check", "--codebook", codebook).returncode, 0)
-        (self.tmp / "serving-kernels.md").write_text(self.card(sources="https://example.org/paper"))
+        (self.skills / "serving-kernels" / "discovered.md").write_text(self.card(sources="https://example.org/paper"))
         bad = self.techniques("--check", "--codebook", codebook)
         self.assertEqual(bad.returncode, 1)
         self.assertIn("names the run it was discovered in", bad.stdout)
+        self.assertEqual(self.techniques("--check", "--codebook", codebook, on=False).returncode, 0, "off: discovered.md is not read")
+        (self.skills / "serving-kernels" / "discovered.md").write_text(self.card())
+        (self.skills / "serving-plan" / "discovered.md").write_text(self.card())
+        self.assertIn("lies beside no skill's catalog", self.techniques("--check", "--codebook", codebook).stdout)
+
+    def test_the_harness_cards_check_and_stay_apart(self):
+        codebook = str(HERE / "adapter" / "skills" / "serving-plan" / "codebook.json")
+        for on in (True, False):
+            r = self.techniques("--check", "--codebook", codebook, on=on, root=HERE / "adapter" / "skills")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        found = sorted((HERE / "adapter" / "skills").glob("*/discovered.md"))
+        self.assertTrue(found)
+        names = {e["name"] for e in json.loads(self.techniques("--json", root=HERE / "adapter" / "skills").stdout) if e.get("discovered")}
+        for page in found:
+            own = (page.parent / "techniques.md").read_text()
+            for name in re.findall(r"^## (.+)$", page.read_text(), re.M):
+                self.assertIn(name.strip(), names)
+                self.assertNotIn(f"## {name}", own, "a discovered card is in a skill's own catalog")
+        self.assertFalse((HERE / "adapter" / "discovered").exists(), "the separate store is gone: the cards live with the skills")
 
     def test_installed_only_with_the_switch_on(self):
         import cli as C
@@ -239,10 +273,42 @@ class Store(unittest.TestCase):
         root = Path(cli["roots"][0]["path"])
         with switch(True), contextlib.redirect_stdout(io.StringIO()):
             install_method.install(HERE, cli, {})
-        self.assertTrue((root / "discovered" / "README.md").is_file())
+        found = sorted(p.relative_to(root / "skills").as_posix() for p in (root / "skills").glob("*/discovered.md"))
+        self.assertEqual(found, sorted(p.relative_to(HERE / "adapter" / "skills").as_posix()
+                                       for p in (HERE / "adapter" / "skills").glob("*/discovered.md")))
+        self.assertTrue((root / "skills" / "serving-research" / "discovered-cards.md").is_file())
+        self.assertFalse((root / "discovered").exists(), "no store apart from skills/")
+        on = subprocess.run([sys.executable, str(root / "skills" / "serving-research" / "techniques"), "--signal", "kernel.moe_experts"],
+                            capture_output=True, text=True, env={**os.environ, "S800_DISCOVERIES": "1"}).stdout
+        self.assertIn("Discovered in earlier engagements", on)
+        own = {p: p.read_bytes() for p in (root / "skills").glob("*/techniques*.md")}
         with switch(False), contextlib.redirect_stdout(io.StringIO()):
             install_method.install(HERE, cli, {})
-        self.assertFalse((root / "discovered").exists(), "off: the discovered store is removed")
+        self.assertEqual(list((root / "skills").glob("*/discovered.md")), [], "off: the installed skills hold no discovered.md")
+        self.assertFalse((root / "skills" / "serving-research" / "discovered-cards.md").exists())
+        self.assertEqual({p: p.read_bytes() for p in (root / "skills").glob("*/techniques*.md")}, own, "the skills' catalogs are as before")
+        off = subprocess.run([sys.executable, str(root / "skills" / "serving-research" / "techniques"), "--signal", "kernel.moe_experts"],
+                             capture_output=True, text=True, env={**os.environ, "S800_DISCOVERIES": "0"}).stdout
+        self.assertNotIn("Discovered in earlier engagements", off)
+
+    def test_fixed_part_of_the_adapter(self):
+        import make_copy
+        self.assertFalse([rel for rel in make_copy.learnable() if "discovered" in rel], "the learner's copy holds a discovered card")
+        self.assertTrue(make_copy.fixed_in_skills("skills/serving-cache/discovered.md"))
+        self.assertFalse(make_copy.fixed_in_skills("skills/serving-cache/techniques.md"))
+        text = (HERE / "adapter" / ".hermit" / "adapter.yaml").read_text()
+        for pattern in make_copy.FIXED_IN_SKILLS:
+            self.assertIn(f"    - {pattern}\n", text)
+        try:
+            sys.path.insert(0, str(REPO / "third_party" / "hermit"))
+            from hermit.adapter import manifest
+            import yaml
+        except ImportError:
+            return
+        structure = manifest.structure_of(yaml.safe_load(text))
+        self.assertTrue(structure.is_fixed("skills/serving-kernels/discovered.md"))
+        self.assertTrue(structure.is_fixed("skills/serving-research/discovered-cards.md"))
+        self.assertFalse(structure.is_fixed("skills/serving-kernels/techniques.md"))
 
 
 class Harvest(unittest.TestCase):
@@ -253,7 +319,8 @@ class Harvest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         shutil.copytree(HERE / "adapter" / "skills", self.tmp / "skills")
-        shutil.copytree(HERE / "adapter" / "discovered", self.tmp / "discovered")
+        for page in (self.tmp / "skills").glob("*/discovered.md"):
+            page.unlink()                                     # start from no discovered card: promote creates the file
         (self.tmp / "records").mkdir()
         shutil.copy(HERE / "adapter" / "records" / "examples.md", self.tmp / "records" / "examples.md")
         self.run_root = self.tmp / "runs" / RUN_KEY
@@ -273,7 +340,7 @@ class Harvest(unittest.TestCase):
         self.record = {"run_id": RUN_KEY, "task": "toy-model-h100-agentx-v2", "tag": "", "agent_config": {},
                        "acceptance": {"gates": {"traffic": 1, "server_ready": 1}, "reward": 5.0}}
         (self.run_root / "run.json").write_text(json.dumps(self.record))
-        self.env = {**os.environ, "HARVEST_SKILLS": str(self.tmp / "skills"), "HARVEST_DISCOVERED": str(self.tmp / "discovered"),
+        self.env = {**os.environ, "HARVEST_SKILLS": str(self.tmp / "skills"),
                     "HARVEST_EXAMPLES": str(self.tmp / "records" / "examples.md"), "HARVEST_INBOX": str(self.tmp / "inbox"),
                     "HARVEST_RUNS": str(self.tmp / "runs"), "HARVEST_POOLS": str(self.tmp / "no-pools.toml"),
                     "HARVEST_LEDGER": str(self.tmp / "ledger.json")}
@@ -295,7 +362,7 @@ class Harvest(unittest.TestCase):
                 f"- sources: discovered in {RUN_KEY}\n")
         record = ("## E?. Own kernel for the verify rows\n- layer: kernel\n- signals: kernel.attention\n- structure: none\n"
                   "- did: scored all verify rows of a request in one pass\n- measured: +20% over M1\n"
-                  f"- seen: {RUN_KEY}\n- from: discovered/serving-kernels.md\n")
+                  f"- seen: {RUN_KEY}\n- from: discovered (serving-kernels/discovered.md)\n")
         text = re.sub(r"(<!-- card -->\n).*?(<!-- end card -->)", lambda m: m.group(1) + card + m.group(2), text, flags=re.S)
         text = re.sub(r"(<!-- record -->\n).*?(<!-- end record -->)", lambda m: m.group(1) + record + m.group(2), text, flags=re.S)
         draft.write_text(text)
@@ -315,14 +382,18 @@ class Harvest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("TODOs are left", r.stderr)
         self.assertEqual((self.tmp / "records" / "examples.md").read_text(), examples)
-        self.assertFalse((self.tmp / "discovered" / "serving-kernels.md").exists())
+        self.assertFalse((self.tmp / "skills" / "serving-kernels" / "discovered.md").exists())
+        self.assertIn("- from: discovered (serving-kernels/discovered.md)", text)
+        catalog = (self.tmp / "skills" / "serving-kernels" / "techniques.md").read_bytes()
         self.finished(draft)
         r = self.harvest("--promote", str(draft))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        store = (self.tmp / "discovered" / "serving-kernels.md").read_text()
+        store = (self.tmp / "skills" / "serving-kernels" / "discovered.md").read_text()
+        self.assertEqual(store.split("\n", 1)[0], "# serving-kernels: cards discovered in engagements, kept apart from techniques.md "
+                         "(the rules: serving-research/discovered-cards.md)", "a one-line header")
         self.assertIn("## Verify rows scored together per request", store)
         self.assertIn(f"- sources: discovered in {RUN_KEY} (seen once)", store)
-        self.assertNotIn("Verify rows scored together", (self.tmp / "skills" / "serving-kernels" / "techniques.md").read_text(),
+        self.assertEqual((self.tmp / "skills" / "serving-kernels" / "techniques.md").read_bytes(), catalog,
                          "a discovered card went into a skill's own catalog")
         n = len(re.findall(r"^## E\d+\. ", examples, re.M))
         after = (self.tmp / "records" / "examples.md").read_text()
@@ -330,7 +401,7 @@ class Harvest(unittest.TestCase):
         self.assertIn('(the card "Verify rows scored together per request")', after)
         r = self.harvest("--check")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("1 card(s) in 1 file(s)", r.stdout)
+        self.assertIn("1 card(s) in 1 skill file(s)", r.stdout)
 
     def test_promote_refused_on_gates_review_or_lint(self):
         draft = self.draft()
@@ -355,7 +426,7 @@ class Harvest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("model name", r.stderr)
         self.assertEqual((self.tmp / "records" / "examples.md").read_text(), examples, "a refused promote wrote the records")
-        self.assertFalse((self.tmp / "discovered" / "serving-kernels.md").exists(), "a refused promote wrote the store")
+        self.assertFalse((self.tmp / "skills" / "serving-kernels" / "discovered.md").exists(), "a refused promote wrote the store")
 
     def test_off_run_and_new_style_discoveries(self):
         rec = json.loads(json.dumps(self.record))

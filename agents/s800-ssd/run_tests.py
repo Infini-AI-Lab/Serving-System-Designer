@@ -49,7 +49,7 @@ SUITES = {
                                           r"s800-ssd/run\.sh", r"test_sweep"], False),
     "adapter": (["bash", "test_adapter.sh"], [r"adapter/", r"hermit/", r"test_adapter"], False),
     "discoveries": ([PY, "-W", "ignore", "test_discoveries.py"], [r"skills/serving-plan/(explore|loops)", r"skills/serving-research/techniques",
-                                                                   r"harvest_discoveries", r"adapter/discovered/", r"adapter/agents/designer", r"page_mode",
+                                                                   r"harvest_discoveries", r"adapter/skills/[^/]+/discovered", r"hermit/make_copy", r"adapter/\.hermit/adapter\.yaml", r"adapter/agents/designer", r"page_mode",
                                                                    r"s800-ssd/CLAUDE\.md", r"s800-ssd/method\.json", r"hermit/builder",
                                                                    r"_lib/cli/(render|install_method)", r"skill_lint", r"harvest_negatives",
                                                                    r"^runner/run\.py", r"test_discoveries"], False),

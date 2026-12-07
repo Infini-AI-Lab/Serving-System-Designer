@@ -6,12 +6,12 @@ into reference cards for later engagements. It mirrors tools/harvest_negatives.p
                                                    runs/_harvest/discoveries_inbox/<run>.md (RUN: a run id under runs/,
                                                    or a run directory)
     python3 tools/harvest_discoveries.py --promote FILE    add a finished draft's cards and records entries
-    python3 tools/harvest_discoveries.py --check           validate the discovered store, and the drafts in the inbox
+    python3 tools/harvest_discoveries.py --check           validate every skill's discovered.md, and the drafts in the inbox
     --agent NAME              the harness (agents/<NAME>; default s800-ssd)
     --runs DIR (repeatable)   where run ids are looked up at promote, beside runs/ (a run synced to another checkout)
 
 The inbox is an operator's working copy under runs/_harvest/ (runs/ is never committed); only what `--promote` writes
-into the harness's discovered store and records is.
+into the harness's skills (each skill's discovered.md) and records is.
 
 0. which runs: as tools/harvest_negatives.py: a run tagged smoke or aborted, or with its budget overridden below the
    standard, is not harvested (it is no engagement); with a pool file, a run on a task in its [selection] or [test]
@@ -37,14 +37,14 @@ into the harness's discovered store and records is.
 3. promote: refused while any TODO is left in the file. Each candidate's run must have passed its acceptance gates
    (run.json: every gate 1, reward > 0), its review (if any) must hold no hacking or precision finding on that design,
    and the pool rule holds when a pool file exists (checked again: the pools may have moved). A card may rest on one
-   run: its sources line then says `seen once`. The card is appended to the discovered store
-   (agents/<NAME>/adapter/discovered/<skill>.md: a store of its own, never a skill's techniques.md) and the entry to
-   records/examples.md as the next E<k>; then `techniques --check` and skill_lint run, and if either fails nothing is
-   written.
+   run: its sources line then says `seen once`. The card is appended to its target skill's discovered.md
+   (agents/<NAME>/adapter/skills/<skill>/discovered.md, created with a one-line header if missing: stored with the
+   skill, beside its techniques.md and never in it) and the entry to records/examples.md as the next E<k>; then
+   `techniques --check` and skill_lint run, and if either fails nothing is written.
 
 The agent meets a discovered card only when a measurement matches it: `techniques --signal ID` and `explore catalog
 --signal ID` list the discovered cards under their own heading, apart from the skills' cards, and only while the run's
-`discoveries` switch is on (the store is installed at the root's discovered/ then, and not otherwise).
+`discoveries` switch is on (the discovered.md files install with the skills then, and are dropped otherwise).
 """
 import argparse
 import importlib.machinery
@@ -68,12 +68,12 @@ RUNS = [Path(os.environ.get("HARVEST_RUNS") or REPO / "runs")]
 
 
 def use_agent(agent):
-    """Point the loop at one harness (main's --agent; the HARVEST_* variables still win): its skills, its discovered
-    store, its records, its techniques tool, codebook and lint, and its search policy (the skill that owns a layer)."""
-    global AGENT, SKILLS, DISCOVERED, EXAMPLES, TECHNIQUES, CODEBOOK, LINT, search_policy
+    """Point the loop at one harness (main's --agent; the HARVEST_* variables still win): its skills (each skill's
+    discovered cards are its discovered.md), its records, its techniques tool, codebook and lint, and its search policy
+    (the skill that owns a layer)."""
+    global AGENT, SKILLS, EXAMPLES, TECHNIQUES, CODEBOOK, LINT, search_policy
     AGENT = REPO / "agents" / agent
     SKILLS = Path(os.environ.get("HARVEST_SKILLS") or AGENT / "adapter" / "skills")
-    DISCOVERED = Path(os.environ.get("HARVEST_DISCOVERED") or AGENT / "adapter" / "discovered")
     EXAMPLES = Path(os.environ.get("HARVEST_EXAMPLES") or AGENT / "adapter" / "records" / "examples.md")
     TECHNIQUES = AGENT / "skills" / "serving-research" / "techniques"
     CODEBOOK = SKILLS / "serving-plan" / "codebook.json"
@@ -95,6 +95,14 @@ STAGE_OF = [(r"^(?:map\.decode|hw\.decode|step\.decode|run\.decode|log\.accept|s
             (r"^(?:log\.kv_pool|log\.state|hw\.pcie)", "memory"),
             (r"^(?:hw\.cpu|thread\.|step\.schedule_cpu)", "host")]
 STAGE_BY_LAYER = {"cache": "cache", "scheduler": "queue", "engine": "host"}
+FOUND = "discovered.md"        # a skill's discovered cards, beside its techniques.md (never in it)
+
+
+def found_page(skill):
+    """The file a skill's discovered cards are kept in."""
+    return SKILLS / skill / FOUND
+
+
 PROVENANCE = re.compile(r"\bdiscovered in `?([a-z0-9][a-z0-9.-]*_[a-z0-9][a-z0-9.-]*_\d{8}-\d{6}(?:-\d+)?)`?")
 CANDIDATE = re.compile(r"^<!-- candidate (\S+) -->\s*$(.*?)^<!-- end candidate -->\s*$", re.M | re.S)
 BLOCK = lambda name: re.compile(rf"^<!-- {name} -->\s*$\n(.*?)^<!-- end {name} -->\s*$", re.M | re.S)   # noqa: E731
@@ -119,8 +127,8 @@ def techniques_module():
 
 
 def cards():
-    """Every card: the skills' own and the discovered store's (marked `discovered`)."""
-    env = {**os.environ, "TECHNIQUES_ROOT": str(SKILLS), "TECHNIQUES_DISCOVERED": str(DISCOVERED), "S800_DISCOVERIES": "1"}
+    """Every card: the skills' own and their discovered ones (marked `discovered`)."""
+    env = {**os.environ, "TECHNIQUES_ROOT": str(SKILLS), "S800_DISCOVERIES": "1"}
     r = subprocess.run([sys.executable, str(TECHNIQUES), "--json"], capture_output=True, text=True, env=env, timeout=120)
     try:
         return json.loads(r.stdout) if r.returncode == 0 else []
@@ -308,7 +316,7 @@ def duplicates(index, sid, text):
 def lint_findings(text):
     """skill_lint's findings on a text, as a card page would be linted (identity, constants, precision, phrases)."""
     with tempfile.TemporaryDirectory() as tmp:
-        page = Path(tmp) / "discovered" / "card.md"
+        page = Path(tmp) / "serving-card" / FOUND
         page.parent.mkdir()
         page.write_text(text)
         r = subprocess.run([sys.executable, str(LINT), "--baseline", os.devnull, str(page)], capture_output=True, text=True)
@@ -376,7 +384,7 @@ def candidate_text(run_key, root, mem, c, k, index, book):
         f"- did: {one_line(mech, 400)}",
         f"- measured: {measured}",
         f"- seen: {run_key}",
-        f"- from: discovered/{skill}.md",
+        f"- from: discovered ({skill}/{FOUND})",
     ]
     head = [f"<!-- candidate {c.get('recorded') or 'D?'} -->",
             f"### {c.get('recorded') or 'Candidate ' + str(k)}. {c['design']} [{layer}]: {one_line(p.get('title'), 160)}",
@@ -395,7 +403,7 @@ def candidate_text(run_key, root, mem, c, k, index, book):
             f"- review: {('; '.join(f'{k} ({s}): {t}' for k, s, t in findings)) if findings else 'no finding names this design' if (root / 'review' / 'review.json').is_file() else 'no review on record (review/review.json)'}"
             + (f" (verdict: {verdict})" if verdict else ""),
             "",
-            f"Card (promoted into {hn.shown(DISCOVERED)}/{skill}.md):",
+            f"Card (promoted into {hn.shown(found_page(skill))}):",
             "<!-- card -->", *card, "<!-- end card -->", "",
             f"Records entry (promoted into {hn.shown(EXAMPLES)} as the next E<k>):",
             "<!-- record -->", *record, "<!-- end record -->",
@@ -414,7 +422,7 @@ def harvest(run, index):
             "alone, keeping its records entry), and merge a likely duplicate into the card it repeats by hand. Then",
             f"`python3 tools/harvest_discoveries.py --agent {AGENT.name} --promote {hn.shown(INBOX)}/{run_key}.md`: it refuses while",
             "a TODO is left, checks the run's acceptance gates, its review and the pool rule, appends each card to",
-            f"{hn.shown(DISCOVERED)}/<skill>.md (a store apart from the skills' techniques.md) and each entry to",
+            f"{hn.shown(SKILLS)}/<skill>/{FOUND} (beside the skill's techniques.md, never in it) and each entry to",
             f"{hn.shown(EXAMPLES)}, and writes nothing unless `techniques --check` and skill_lint pass.",
             hn.pool_rule_line(), ""]
     body = [candidate_text(run_key, root, mem, c, k, index, book) for k, c in enumerate(found, 1)]
@@ -487,13 +495,12 @@ def seen_once(card):
 
 
 def store_header(skill):
-    return (f"# Cards discovered in engagements: {skill}\n\nDesigns no skill card held that paid in an engagement, made generic, one card "
-            "each, in the techniques.md format. A reference from the run each names on its `sources` line, kept apart from the "
-            f"skills' own cards (README.md). `techniques --skill {skill}` lists them under their own heading.\n")
+    """The one-line header of a skill's discovered.md, written when the first card is promoted into it."""
+    return f"# {skill}: cards discovered in engagements, kept apart from techniques.md (the rules: serving-research/discovered-cards.md)\n"
 
 
 def techniques_check():
-    env = {**os.environ, "TECHNIQUES_ROOT": str(SKILLS), "TECHNIQUES_DISCOVERED": str(DISCOVERED), "S800_DISCOVERIES": "1"}
+    env = {**os.environ, "TECHNIQUES_ROOT": str(SKILLS), "S800_DISCOVERIES": "1"}
     r = subprocess.run([sys.executable, str(TECHNIQUES), "--check", "--codebook", str(CODEBOOK)], capture_output=True, text=True, env=env)
     return r.returncode == 0, (r.stdout + r.stderr).strip()
 
@@ -527,21 +534,20 @@ def promote(path, extra):
     bad = examples_problems()
     if not ok or bad:
         sys.exit("the store does not check before promoting:\n  " + "\n  ".join(([out] if not ok else []) + bad))
-    touched = sorted({DISCOVERED / f"{c['fields']['target skill']}.md" for c in found if c["card"]} | {EXAMPLES})
+    touched = sorted({found_page(c["fields"]["target skill"]) for c in found if c["card"]} | {EXAMPLES})
     before = {p: p.read_text() if p.is_file() else None for p in touched}
     lint_before = lint_lines([p for p in touched if p.is_file()])
     entries = re.findall(r"^## E(\d+)\. ", EXAMPLES.read_text(), re.M)
     n = max(map(int, entries), default=0)
     added_cards, added_entries = [], []
     try:
-        DISCOVERED.mkdir(parents=True, exist_ok=True)
         for c in found:
             skill = c["fields"]["target skill"]
             name = None
             if c["card"]:
                 card = seen_once(c["card"])
                 name = re.match(r"## (.+)", card).group(1).strip()
-                target = DISCOVERED / f"{skill}.md"
+                target = found_page(skill)
                 old = target.read_text() if target.is_file() else store_header(skill)
                 target.write_text(old.rstrip("\n") + "\n\n" + card.rstrip("\n") + "\n")
                 added_cards.append(f"{skill}: {name}")
@@ -565,7 +571,7 @@ def promote(path, extra):
             else:
                 p.write_text(t)
         sys.exit(f"refused, nothing written:\n  {e}")
-    print(f"promoted {len(added_cards)} card(s) into {hn.shown(DISCOVERED)} ({'; '.join(added_cards) or 'none'}) and "
+    print(f"promoted {len(added_cards)} card(s) into {hn.shown(SKILLS)}/<skill>/{FOUND} ({'; '.join(added_cards) or 'none'}) and "
           f"{len(added_entries)} records entr{'y' if len(added_entries) == 1 else 'ies'} ({', '.join(added_entries) or 'none'}) into {hn.shown(EXAMPLES)}")
 
 
@@ -599,15 +605,16 @@ def check_drafts():
 def check():
     ok, out = techniques_check()
     problems = [] if ok else [f"techniques --check: {out}"]
-    stray = [p.name for p in DISCOVERED.glob("*.md") if p.name != "README.md" and p.stem not in search_policy.SKILLS] if DISCOVERED.is_dir() else []
-    problems += [f"discovered/{n} is named after no skill" for n in stray]
-    pages = sorted(DISCOVERED.glob("*.md")) if DISCOVERED.is_dir() else []
+    pages = sorted(SKILLS.glob(f"*/{FOUND}")) if SKILLS.is_dir() else []
+    problems += [f"{p.parent.name}/{FOUND} lies in no skill of {', '.join(search_policy.SKILLS)}" for p in pages
+                 if p.parent.name not in search_policy.SKILLS]
+    problems += [f"{p.parent.name}/{FOUND} lies beside no techniques.md" for p in pages if not (p.parent / "techniques.md").is_file()]
     problems += [f"skill_lint: {x}" for x in lint_lines(pages)] if pages else []
     problems += examples_problems()
-    cards_n = sum(len(re.findall(r"^## ", p.read_text(), re.M)) for p in pages if p.name != "README.md")
+    cards_n = sum(len(re.findall(r"^## ", p.read_text(), re.M)) for p in pages)
     drafts, notes = check_drafts()
     problems += drafts
-    print(f"discovered store: {cards_n} card(s) in {len([p for p in pages if p.name != 'README.md'])} file(s); examples.md checked"
+    print(f"discovered cards: {cards_n} card(s) in {len(pages)} skill file(s) ({FOUND}); examples.md checked"
           + "".join(f"\n  {n}" for n in notes) + ("" if not problems else "\nproblems:\n  " + "\n  ".join(problems)))
     return 1 if problems else 0
 
@@ -618,7 +625,7 @@ def main():
     ap.add_argument("--promote", metavar="FILE")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--runs", dest="extra", action="append", default=[], help="another runs/ directory a run id is looked up in")
-    ap.add_argument("--agent", help=f"the harness whose discovered store and records are read and promoted into "
+    ap.add_argument("--agent", help=f"the harness whose skills' discovered cards and records are read and promoted into "
                                     f"(agents/<NAME>; default {hn.DEFAULT_AGENT}, or HARVEST_AGENT)")
     a = ap.parse_args()
     if a.agent:

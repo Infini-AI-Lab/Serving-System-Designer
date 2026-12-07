@@ -72,7 +72,8 @@ export S800_DESIGN_SOURCE="${DESIGN_SOURCE:-catalog}"
 if [ "${HERMIT_ON:-0}" != 1 ]; then PAGE_MODE=single; elif [ "$S800_DESIGN_SOURCE" = catalog ]; then PAGE_MODE=catalog; else PAGE_MODE=advise; fi
 # Discoveries (harness.toml's discoveries, on by default): a design no card holds that pays is recorded and written up,
 # both loops' pages encourage designing past the cards (page_mode.py's `discoveries` passages, method.json's env-gated
-# clauses), and the cards discovered in earlier engagements are installed at the root's discovered/ (install_method.py).
+# clauses), and the cards discovered in earlier engagements install with the skills (each skill's discovered.md, beside
+# its techniques.md; install_method.py drops them while the switch is off).
 # Off: none of it, for explore, the hooks, the stream and the install alike.
 case "$(cfg discoveries)" in False|false|0) export S800_DISCOVERIES=0 ;; *) export S800_DISCOVERIES=1; PAGE_MODE="$PAGE_MODE,discoveries" ;; esac
 # Render the mode-specific session goal (`goal.md` filtered via `page_mode.py`) consumed by the CLI driver on the initial session.
@@ -104,7 +105,7 @@ always_on() {                       # $1: an install root
   echo; echo "## Where the skills live"; echo
   cli_vocab skills_intro companions="designs.md, leap.md, time.md, method.md, profiling.md"; echo
   echo '```'
-  for doc in "$root/skills"/*/*.md; do [ -f "$doc" ] && echo "$doc"; done
+  for doc in "$root/skills"/*/*.md; do [ -f "$doc" ] && case "$doc" in */discovered.md|*/discovered-cards.md) ;; *) echo "$doc" ;; esac; done
   echo '```'
   # The records (adapter/records, installed beside skills/): earlier engagements' examples, mistakes and patterns, one store.
   if [ -d "$root/records" ]; then
@@ -114,12 +115,12 @@ always_on() {                       # $1: an install root
     echo '```'
   fi
   echo "Each layer skill's techniques.md holds reference cards, looked up when a profile's loss matches one (\`techniques --signal ID\`): not the space of designs, and a design no card holds is as valid."
-  # The cards discovered in engagements before this one (adapter/discovered, installed beside skills/ only with
-  # discoveries on): a store of their own, never mixed into a skill's techniques.md.
-  if [ "${S800_DISCOVERIES:-1}" = 1 ] && ls "$root/discovered"/serving-*.md > /dev/null 2>&1; then
+  # The cards discovered in engagements before this one (each skill's discovered.md, installed with the skills only with
+  # discoveries on): listed apart, never mixed into a skill's techniques.md.
+  if [ "${S800_DISCOVERIES:-1}" = 1 ] && ls "$root/skills"/*/discovered.md > /dev/null 2>&1; then
     echo "Cards discovered in engagements before this one, each a reference from the run it came from, kept apart from the skills' own (\`techniques\` lists them under their own heading):"
     echo '```'
-    for doc in "$root/discovered"/serving-*.md; do [ -f "$doc" ] && echo "$doc"; done
+    for doc in "$root/skills"/*/discovered.md "$root/skills"/serving-research/discovered-cards.md; do [ -f "$doc" ] && echo "$doc"; done
     echo '```'
   fi
   # Three rules that are stated in the brief and needed long after it. The brief is the first message and does
@@ -209,7 +210,8 @@ mkdir -p "$MATERIALS"
 cp -r "$HERE/skills/." "$MATERIALS/"
 cp -r "$HERE/adapter/skills/." "$MATERIALS/"
 if [ -d "$HERE/adapter/records" ]; then mkdir -p "$MATERIALS/records" && cp -r "$HERE/adapter/records/." "$MATERIALS/records/"; fi
-if [ "${S800_DISCOVERIES:-1}" = 1 ] && [ -d "$HERE/adapter/discovered" ]; then mkdir -p "$MATERIALS/discovered" && cp -r "$HERE/adapter/discovered/." "$MATERIALS/discovered/"; fi
+# The discovered cards came with the adapter's skills; with discoveries off the agent was given none of them.
+if [ "${S800_DISCOVERIES:-1}" != 1 ]; then rm -f "$MATERIALS"/*/discovered.md "$MATERIALS"/serving-research/discovered-cards.md; fi
 if [ -d "$HERE/learned" ]; then mkdir -p "$MATERIALS/learned" && cp -r "$HERE/learned/." "$MATERIALS/learned/"; fi
 cp "$HERE/CLAUDE.md" "$MATERIALS/CLAUDE.md"
 

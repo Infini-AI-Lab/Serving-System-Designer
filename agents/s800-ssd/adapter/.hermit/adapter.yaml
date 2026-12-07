@@ -25,7 +25,9 @@ structure:
   fixed:
     - exports.yaml
     - README.md
-    # discovered/: cards promoted from earlier engagements' discoveries, installed at the root's discovered/ while
+    # each skill's discovered.md (and the rules page beside serving-research's): cards promoted from earlier
+    # engagements' discoveries, stored with the skills beside their techniques.md and installed with them while
     # harness.toml's `discoveries` is on; only tools/harvest_discoveries.py --promote writes them
-    - discovered/*.md
+    - skills/*/discovered.md
+    - skills/serving-research/discovered-cards.md
 check: .hermit/check.py:check

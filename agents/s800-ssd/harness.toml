@@ -49,7 +49,8 @@ design_source = "catalog"
 
 # Discoveries: a design no skill card holds that is kept or shipped with a credited gain is a discovery. When true,
 # explore records it and asks the agent, as a note, to write it up; both loops' pages encourage designing past the cards;
-# the cards promoted from earlier discoveries (adapter/discovered/, listed apart from the skills' own) are installed;
+# the cards promoted from earlier discoveries (each skill's discovered.md beside its techniques.md, listed apart from the
+# skills' own) are installed with the skills;
 # and the post-run harvest drafts new ones (tools/harvest_discoveries.py). When false: none of it (no record, no note,
 # no page text, no discovered cards, no harvest). Per run: --set discoveries=false
 discoveries = true

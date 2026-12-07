@@ -25,8 +25,8 @@ negatives.md (a pattern seen in a second run becomes a row of patterns.md, a mis
 loop may add to the records during an engagement (they are on its surface, hermit/stream.py), and the examples it adds
 to a page while it runs (`## Examples from this engagement`) are moved here after the engagement (hermit/promote.py),
 each naming the engagement. A design no card held that paid (a discovery, `explore discoveries`) is drafted after
-the engagement by `tools/harvest_discoveries.py RUN` as a generic card for the discovered store (`adapter/discovered/`,
-apart from the skills' catalogs) and an entry here with its numbers; `--promote` adds both. An operator moves an
+the engagement by `tools/harvest_discoveries.py RUN` as a generic card for its skill's `discovered.md` (beside
+the skill's catalog, never in it) and an entry here with its numbers; `--promote` adds both. An operator moves an
 example here, not onto a page, when a review finds one: the pages keep only the pattern and the measurement that shows it, with a pointer here where useful.
 
 **Where it is.** In S800's source, `agents/s800-ssd/adapter/records/` (a part of the Hermit adapter). Installed, the

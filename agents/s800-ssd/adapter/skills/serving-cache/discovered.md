@@ -1,0 +1,11 @@
+# serving-cache: cards discovered in engagements, kept apart from techniques.md (the rules: serving-research/discovered-cards.md)
+
+## Recurrent states published only where a later request can resume
+- signals: map.thrash, log.state_pool, cache.other_loss, run.cache_hit
+- stage: cache
+- mechanism: on a recurrent hybrid a chunked prefill can hand the prefix cache one state per chunk boundary, and each state costs a whole slot. A later request resumes only from a prompt end or a fork point, so most of those intermediate states are never matched, yet under a burst of long cold prompts they fill the state pool and evict other sessions' prompt-end states, whose next turns then prefill their whole context again. Publish states only at the prompt end, at known fork points and at sparse anchors along a long prompt (so a fork inside it still finds a state near it), and cap the states kept per path. The complement of "State checkpoints where the next request diverges": that card adds states where they are needed, this one stops spending slots where they are not.
+- where: `prepare_for_caching_req`, `_select_finished_checkpoint` in mem_cache/unified_cache/components/mamba.py; the chunk-end donation in managers/schedule_batch.py; `--mamba-track-interval`, `--mamba-max-states-per-path` where the build has it; an anchor stride as an environment setting of the patch.
+- measure: per request, re-prefilled tokens whose prefix was cached before (`explore map` map.thrash, cache.other_loss on a hybrid); the boot log's state slots against the states held per session (`mamba usage`); state evictions during bursts of long cold prompts.
+- bound: the re-prefill tokens of sessions whose prompt-end state was evicted, priced at the prefill rate, as map.thrash's share of request time; zero when the state pool never fills.
+- fails: anchors too sparse for the traffic's fork points lose those hits; a cap below the states a session's turns need; traffic with no long cold prompts never fills the pool; the speculative and overlap paths keep their slot logic (a wrong-state resume changes outputs: compare greedy outputs on resumed turns).
+- sources: discovered in nemotron3.5-super-vl-120b-a12b-nvfp4-h200nvl-agentx-v2_claude-sonnet-5-5_20261129-202214 (seen once); https://pytorch.org/blog/hybrid-models-meet-sglang-more-than-full-attention/

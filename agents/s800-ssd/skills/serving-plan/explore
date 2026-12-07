@@ -10936,7 +10936,7 @@ def cmd_gate(args):
 # D<k>) with the gain credited over its same-seed, same-load parent, the signal it moved, its code and its launch flags;
 # the agent is told once, as a note, never a hold, to write it up (`explore discovery P<k> ...`), and the finish asks
 # once for any not written up. After the engagement tools/harvest_discoveries.py drafts a card and a
-# records entry from it, which an operator edits and promotes into the discovered store and the records.
+# records entry from it, which an operator edits and promotes into its skill's discovered.md and the records.
 
 DISCOVERY_WRITEUP = ("mechanism", "applies_when", "measure", "fails")
 _CARDS = []
